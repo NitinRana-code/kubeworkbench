@@ -1,0 +1,6 @@
+{
+  "name": "KubeContext — Kubernetes MCP & Topology Workbench",
+  "description": "Interactive Kubernetes cluster topology visualizer, live pod telemetry console, and MCP server chat interface with human-in-the-loop input dialogs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
