@@ -426,6 +426,16 @@ export function TopologyGraph({
   const pendingNodePosRef = useRef<{ nodeId: string; x: number; y: number } | null>(null);
   const minimapDragRef = useRef<{ pointerId: number } | null>(null);
   const suppressNextClickRef = useRef(false);
+  const hoverTimeoutRef = useRef<number | null>(null);
+
+  const handleNodeMouseEnter = (nodeId: string) => {
+    if (pointerAction) return;
+    setHoveredNodeId(nodeId);
+  };
+
+  const handleNodeMouseLeave = () => {
+    setHoveredNodeId(null);
+  };
 
   const dragStateRef = useRef<{
     pointerId: number;
@@ -1384,12 +1394,8 @@ export function TopologyGraph({
                 data-topology-node="true"
                 role="button"
                 tabIndex={0}
-                onMouseEnter={() => {
-                  if (!pointerAction) setHoveredNodeId(node.id);
-                }}
-                onMouseLeave={() => {
-                  if (!pointerAction) setHoveredNodeId(null);
-                }}
+                onMouseEnter={() => handleNodeMouseEnter(node.id)}
+                onMouseLeave={handleNodeMouseLeave}
                 onPointerDown={(e) => {
                   if (e.button !== 0) return;
                   e.stopPropagation();
@@ -1501,11 +1507,11 @@ export function TopologyGraph({
               <div
                 key={`hover-preview-${hoveredNode.id}`}
                 data-topology-ui="true"
-                onMouseEnter={() => setHoveredNodeId(hoveredNode.id)}
-                onMouseLeave={() => setHoveredNodeId(null)}
+                onMouseEnter={() => handleNodeMouseEnter(hoveredNode.id)}
+                onMouseLeave={handleNodeMouseLeave}
                 className="absolute z-40 pointer-events-auto w-72 bg-white/95 dark:bg-[#0F1624]/95 backdrop-blur-md border border-slate-200 dark:border-slate-800 rounded-xl p-3 shadow-xl text-left flex flex-col gap-2.5 animate-in fade-in zoom-in-95 duration-100"
                 style={{
-                  left: hPos.x + nodeWidth + 16,
+                  left: hPos.x + nodeWidth + 2,
                   top: hPos.y,
                 }}
               >
