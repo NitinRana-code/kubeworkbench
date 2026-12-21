@@ -311,6 +311,7 @@ export default function App() {
           return;
         }
         retryDelayMs = 1000;
+        fetchClusterSummaries();
         sendWsSubscribe(
           activeClusterIdRef.current,
           activeNamespaceRef.current,
@@ -429,7 +430,7 @@ export default function App() {
         wsRef.current = null;
       }
     };
-  }, [sendWsSubscribe]);
+  }, [fetchClusterSummaries, sendWsSubscribe]);
 
   // Push subscription changes (cluster, namespace, or selected pod) over the open WebSocket
   useEffect(() => {

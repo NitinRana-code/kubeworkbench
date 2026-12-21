@@ -1,19 +1,30 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# KubeContext
 
-# Run and deploy your AI Studio app
-
-This contains everything you need to run your app locally.
-https://ai.studio/apps/cfdbcfaf-99ac-4130-b888-7f56f38a6d6c
+Frontend (`./frontend`) and Python Kubernetes/MCP backend (`./backend`) run as two separate services.
 
 ## Run Locally
 
-**Prerequisites:**  Node.js
+### 1. Start the Backend (`./backend`)
 
+**Prerequisites:** Python 3.10+
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+```bash
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+uvicorn k8s_mcp_backend.api:app --host 0.0.0.0 --port 8001
+```
+
+Set `GEMINI_API_KEY` (and optional `KUBECONFIG`) in `backend/.env` if using Gemini MCP chat or a custom kubeconfig path.
+
+### 2. Start the Frontend (root)
+
+**Prerequisites:** Node.js 18+
+
+```bash
+npm install
+npm run dev
+```
+
+The frontend runs on `http://localhost:3000` and proxies `/api/*` HTTP and WebSocket traffic to `BACKEND_URL` (default `http://127.0.0.1:8001`).
