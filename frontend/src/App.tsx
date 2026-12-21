@@ -3,6 +3,7 @@ import { LayoutGrid, Plus, RotateCcw } from 'lucide-react';
 import { ContextSwitchModal } from './components/ContextSwitchModal';
 import { McpChatWindow } from './components/McpChatWindow';
 import { McpInputModal } from './components/McpInputModal';
+import { NamespaceQuotaBar } from './components/NamespaceQuotaBar';
 import { PodTelemetryWindow } from './components/PodTelemetryWindow';
 import {
   Sidebar,
@@ -759,6 +760,13 @@ export default function App() {
           desktopSidebarOpen={desktopSidebarOpen}
           onToggleSidebar={handleToggleSidebar}
           onOpenContextModal={() => setContextModalOpen(true)}
+        />
+
+        <NamespaceQuotaBar
+          cluster={clusterState}
+          clusterId={activeClusterId}
+          namespace={activeNamespace}
+          onAskMcp={handleAskMcpFromWorkspace}
         />
 
         {/* Instant Restore Bar for Closed Split-View Tabs */}

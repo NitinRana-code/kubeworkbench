@@ -13,6 +13,7 @@ from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
 from k8s_mcp_backend.k8s_utils import (
+    build_namespace_quota_usage,
     detect_log_level,
     extract_workload_refs,
     infer_provider,
@@ -261,10 +262,24 @@ class LiveKubernetesClientProvider:
             except ApiException:
                 return []
 
-        with ThreadPoolExecutor(max_workers=10) as pool:
+        def _safe_list_resource_quotas() -> List[Any]:
+            try:
+                return core_v1.list_namespaced_resource_quota(namespace, _request_timeout=8).items
+            except ApiException:
+                return []
+
+        def _safe_list_nodes() -> List[Any]:
+            try:
+                return core_v1.list_node(_request_timeout=8).items
+            except ApiException:
+                return []
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
             f_pod_metrics = pool.submit(self._fetch_pod_metrics_map, custom_api, namespace)
             f_ing = pool.submit(_safe_list_ingresses)
             f_ep = pool.submit(_safe_list_endpoints)
+            f_rq = pool.submit(_safe_list_resource_quotas)
+            f_nodes = pool.submit(_safe_list_nodes)
             f_svc = pool.submit(core_v1.list_namespaced_service, namespace, _request_timeout=8)
             f_dep = pool.submit(apps_v1.list_namespaced_deployment, namespace, _request_timeout=8)
             f_sts = pool.submit(apps_v1.list_namespaced_stateful_set, namespace, _request_timeout=8)
@@ -276,6 +291,8 @@ class LiveKubernetesClientProvider:
             pod_metrics_map = f_pod_metrics.result()
             raw_ingresses = f_ing.result()
             raw_endpoints = f_ep.result()
+            raw_quotas = f_rq.result()
+            raw_cluster_nodes = f_nodes.result()
             raw_services = f_svc.result().items
             raw_deployments = f_dep.result().items
             raw_statefulsets = f_sts.result().items
@@ -616,6 +633,24 @@ class LiveKubernetesClientProvider:
                     else:
                         svc["status"] = "Healthy"
 
+        cpu_cap_total = 0
+        mem_cap_total = 0
+        for n in raw_cluster_nodes:
+            cap = n.status.capacity if getattr(n, "status", None) and getattr(n.status, "capacity", None) else {}
+            cpu_cap_total += parse_cpu_millicores(cap.get("cpu")) or 4000
+            mem_cap_total += parse_memory_mib(cap.get("memory")) or 8192
+
+        quota_usage = build_namespace_quota_usage(
+            pods=pods,
+            workloads=workloads,
+            services=services,
+            configs=configs,
+            cpu_capacity_millicores=cpu_cap_total,
+            mem_capacity_mib=mem_cap_total,
+            resource_quotas=raw_quotas,
+            pvc_objects=raw_pvcs,
+        )
+
         return {
             "name": namespace,
             "status": "Active",
@@ -624,6 +659,7 @@ class LiveKubernetesClientProvider:
             "workloads": workloads,
             "pods": pods,
             "configs": configs,
+            "quotaUsage": quota_usage,
         }
 
     def get_cluster_state(self, cluster_id: str, namespace_filter: Optional[str] = None) -> Optional[Dict[str, Any]]:

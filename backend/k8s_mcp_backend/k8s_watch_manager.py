@@ -9,6 +9,7 @@ from kubernetes import client, watch
 from kubernetes.client.rest import ApiException
 
 from k8s_mcp_backend.k8s_utils import (
+    build_namespace_quota_usage,
     extract_workload_refs,
     infer_provider,
     iso_now,
@@ -76,6 +77,7 @@ class ClusterWatchCache:
         self.secrets: Dict[Tuple[str, str], Any] = {}
         self.pvcs: Dict[Tuple[str, str], Any] = {}
         self.serviceaccounts: Dict[Tuple[str, str], Any] = {}
+        self.resource_quotas: Dict[Tuple[str, str], Any] = {}
 
         # Metrics cache: (namespace, pod_name) -> (cpu_m, mem_mib), node_name -> (cpu_m, mem_mib)
         self.pod_metrics: Dict[Tuple[str, str], Tuple[int, int]] = {}
@@ -124,6 +126,7 @@ class ClusterWatchCache:
                 ("secrets", True, lambda ac: client.CoreV1Api(ac).list_secret_for_all_namespaces),
                 ("pvcs", True, lambda ac: client.CoreV1Api(ac).list_persistent_volume_claim_for_all_namespaces),
                 ("serviceaccounts", True, lambda ac: client.CoreV1Api(ac).list_service_account_for_all_namespaces),
+                ("resource_quotas", True, lambda ac: client.CoreV1Api(ac).list_resource_quota_for_all_namespaces),
             ]
 
             for kind, namespaced, fn_builder in specs:
@@ -922,6 +925,26 @@ class ClusterWatchCache:
             ingresses.sort(key=lambda x: x["name"])
             configs.sort(key=lambda x: x["name"])
 
+            ns_pvcs = [pvc for (ns, _), pvc in self.pvcs.items() if ns == namespace]
+            ns_quotas = [rq for (ns, _), rq in self.resource_quotas.items() if ns == namespace]
+            cpu_cap_total = 0
+            mem_cap_total = 0
+            for n in self.nodes.values():
+                cap = n.status.capacity if getattr(n, "status", None) and getattr(n.status, "capacity", None) else {}
+                cpu_cap_total += parse_cpu_millicores(cap.get("cpu")) or 4000
+                mem_cap_total += parse_memory_mib(cap.get("memory")) or 8192
+
+            quota_usage = build_namespace_quota_usage(
+                pods=pods,
+                workloads=workloads,
+                services=services,
+                configs=configs,
+                cpu_capacity_millicores=cpu_cap_total,
+                mem_capacity_mib=mem_cap_total,
+                resource_quotas=ns_quotas,
+                pvc_objects=ns_pvcs,
+            )
+
             return {
                 "name": namespace,
                 "status": "Active",
@@ -930,6 +953,7 @@ class ClusterWatchCache:
                 "workloads": workloads,
                 "pods": pods,
                 "configs": configs,
+                "quotaUsage": quota_usage,
             }
 
     def get_cluster_state(self, namespace_filter: Optional[str] = None) -> Dict[str, Any]:

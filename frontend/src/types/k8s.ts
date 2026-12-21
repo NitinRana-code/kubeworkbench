@@ -133,6 +133,36 @@ export interface PodLogEntry {
   message: string;
 }
 
+export interface K8sNamespaceQuotaUsage {
+  hasResourceQuota: boolean;
+  quotaNames: string[];
+  cpuUsedMillicores: number;
+  cpuRequestedMillicores: number;
+  cpuLimitMillicores: number;
+  cpuQuotaMillicores: number | null;
+  cpuQuotaSource: 'ResourceQuota' | 'ClusterCapacity';
+  cpuCapacityMillicores: number;
+  memUsedMiB: number;
+  memRequestedMiB: number;
+  memLimitMiB: number;
+  memQuotaMiB: number | null;
+  memQuotaSource: 'ResourceQuota' | 'ClusterCapacity';
+  memCapacityMiB: number;
+  podCount: number;
+  podQuota: number | null;
+  pvcCount: number;
+  pvcQuota: number | null;
+  storageRequestedGiB: number;
+  storageQuotaGiB: number | null;
+  workloadCount: number;
+  serviceCount: number;
+  serviceQuota: number | null;
+  configMapCount: number;
+  configMapQuota: number | null;
+  secretCount: number;
+  secretQuota: number | null;
+}
+
 export interface K8sNamespaceSnapshot {
   name: string;
   status: 'Active';
@@ -141,6 +171,7 @@ export interface K8sNamespaceSnapshot {
   workloads: K8sWorkload[];
   pods: K8sPod[];
   configs: K8sConfigArtifact[];
+  quotaUsage?: K8sNamespaceQuotaUsage;
 }
 
 export interface K8sClusterSummary {

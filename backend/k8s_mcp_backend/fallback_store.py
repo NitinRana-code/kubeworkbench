@@ -6,6 +6,8 @@ import string
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+from k8s_mcp_backend.k8s_utils import build_namespace_quota_usage
+
 
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -385,6 +387,17 @@ def _create_initial_clusters() -> Dict[str, Dict[str, Any]]:
                         "status": "Healthy",
                     },
                 ],
+                "resourceQuota": {
+                    "quotaNames": ["prod-ns-compute-quota"],
+                    "cpuQuotaMillicores": 8000,
+                    "memQuotaMiB": 16384,
+                    "podQuota": 20,
+                    "pvcQuota": 8,
+                    "storageQuotaGiB": 200.0,
+                    "serviceQuota": 12,
+                    "configMapQuota": 30,
+                    "secretQuota": 25,
+                },
             },
             "payments": {
                 "name": "payments",
@@ -571,6 +584,17 @@ def _create_initial_clusters() -> Dict[str, Dict[str, Any]]:
                         "status": "Healthy",
                     },
                 ],
+                "resourceQuota": {
+                    "quotaNames": ["payments-pci-quota"],
+                    "cpuQuotaMillicores": 6000,
+                    "memQuotaMiB": 12288,
+                    "podQuota": 12,
+                    "pvcQuota": 5,
+                    "storageQuotaGiB": 100.0,
+                    "serviceQuota": 10,
+                    "configMapQuota": 20,
+                    "secretQuota": 20,
+                },
             },
             "kube-system": {
                 "name": "kube-system",
@@ -870,6 +894,17 @@ def _create_initial_clusters() -> Dict[str, Dict[str, Any]]:
                         "status": "Healthy",
                     },
                 ],
+                "resourceQuota": {
+                    "quotaNames": ["staging-team-quota"],
+                    "cpuQuotaMillicores": 4000,
+                    "memQuotaMiB": 8192,
+                    "podQuota": 16,
+                    "pvcQuota": 6,
+                    "storageQuotaGiB": 100.0,
+                    "serviceQuota": 10,
+                    "configMapQuota": 25,
+                    "secretQuota": 20,
+                },
             },
             "ml-inference": {
                 "name": "ml-inference",
@@ -964,6 +999,17 @@ def _create_initial_clusters() -> Dict[str, Dict[str, Any]]:
                         "status": "Healthy",
                     },
                 ],
+                "resourceQuota": {
+                    "quotaNames": ["ml-inference-quota"],
+                    "cpuQuotaMillicores": 4000,
+                    "memQuotaMiB": 10240,
+                    "podQuota": 8,
+                    "pvcQuota": 4,
+                    "storageQuotaGiB": 250.0,
+                    "serviceQuota": 6,
+                    "configMapQuota": 15,
+                    "secretQuota": 10,
+                },
             },
         },
     }
@@ -1091,6 +1137,17 @@ def _create_initial_clusters() -> Dict[str, Dict[str, Any]]:
                         "status": "Healthy",
                     }
                 ],
+                "resourceQuota": {
+                    "quotaNames": ["sandbox-dev-quota"],
+                    "cpuQuotaMillicores": 2000,
+                    "memQuotaMiB": 4096,
+                    "podQuota": 10,
+                    "pvcQuota": 4,
+                    "storageQuotaGiB": 50.0,
+                    "serviceQuota": 8,
+                    "configMapQuota": 15,
+                    "secretQuota": 15,
+                },
             }
         },
     }
@@ -1110,6 +1167,22 @@ class FallbackClusterStore:
         self.pod_logs: Dict[str, List[Dict[str, Any]]] = {}
         self._seq = 1
         self._seed_initial_logs()
+        for cluster in self.clusters.values():
+            self._recompute_namespace_quotas(cluster)
+
+    def _recompute_namespace_quotas(self, cluster: Dict[str, Any]) -> None:
+        cpu_cap = sum(int(n.get("cpuCapacityMillicores") or 0) for n in cluster.get("nodes", []))
+        mem_cap = sum(int(n.get("memCapacityMiB") or 0) for n in cluster.get("nodes", []))
+        for ns in cluster.get("namespaces", {}).values():
+            ns["quotaUsage"] = build_namespace_quota_usage(
+                pods=ns.get("pods", []),
+                workloads=ns.get("workloads", []),
+                services=ns.get("services", []),
+                configs=ns.get("configs", []),
+                cpu_capacity_millicores=cpu_cap,
+                mem_capacity_mib=mem_cap,
+                preset_quota=ns.get("resourceQuota"),
+            )
 
     def _next_id(self, prefix: str) -> str:
         self._seq += 1
@@ -1322,6 +1395,7 @@ class FallbackClusterStore:
                 node["podCount"] = pod_count
                 node["cpuUsedMillicores"] = min(node["cpuCapacityMillicores"], cpu_used + 450)
                 node["memUsedMiB"] = min(node["memCapacityMiB"], mem_used + 1800)
+            self._recompute_namespace_quotas(cluster)
 
     def get_cluster_summaries(self) -> List[Dict[str, Any]]:
         result: List[Dict[str, Any]] = []
@@ -1384,6 +1458,7 @@ class FallbackClusterStore:
                         svc["status"] = w["status"]
             if any(p["status"] in ("CrashLoopBackOff", "Pending") for p in ns["pods"]):
                 degraded = True
+        self._recompute_namespace_quotas(cluster)
         cluster["status"] = "Degraded" if degraded else "Healthy"
 
     def scale_workload(self, cluster_id: str, namespace: str, workload_name: str, replicas: int) -> Dict[str, Any]:

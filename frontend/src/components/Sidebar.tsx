@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { K8sClusterState, K8sClusterSummary } from '../types/k8s';
 import { getStatusTone } from '../utils/format';
+import { deriveQuotaUsage, formatCpuCompact, formatMemCompact } from './NamespaceQuotaBar';
 
 export type WorkspaceFocus = 'split' | 'topology' | 'telemetry' | 'chat';
 export type WorkbenchPaneKey = 'topology' | 'telemetry' | 'chat';
@@ -148,6 +149,7 @@ export function Sidebar({
     activeCluster?.namespacePodCounts?.[activeNamespace] ??
     activeSummary?.namespacePodCounts?.[activeNamespace] ??
     0;
+  const activeNsQuota = deriveQuotaUsage(activeCluster, activeNamespace);
   const clusterTone = activeCluster ? getStatusTone(activeCluster.status) : null;
 
   const providerColor =
@@ -407,6 +409,28 @@ export function Sidebar({
                 {activeCluster.nodes.length} nodes · {activeNsPodCount} pods
               </span>
             </div>
+            {activeNsQuota && (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400">NS CPU</span>
+                  <span className="font-mono text-slate-700 dark:text-slate-300">
+                    {formatCpuCompact(activeNsQuota.cpuUsedMillicores)}
+                    {activeNsQuota.cpuQuotaMillicores !== null
+                      ? ` / ${formatCpuCompact(activeNsQuota.cpuQuotaMillicores)}`
+                      : ''}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400">NS Mem</span>
+                  <span className="font-mono text-slate-700 dark:text-slate-300">
+                    {formatMemCompact(activeNsQuota.memUsedMiB)}
+                    {activeNsQuota.memQuotaMiB !== null
+                      ? ` / ${formatMemCompact(activeNsQuota.memQuotaMiB)}`
+                      : ''}
+                  </span>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
