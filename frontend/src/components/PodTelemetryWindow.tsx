@@ -12,6 +12,12 @@ import {
 } from 'lucide-react';
 import type { K8sPod, PodLogEntry, PodMetricPoint } from '../types/k8s';
 import { formatAge, formatTimeShort, getStatusTone } from '../utils/format';
+import {
+  type LogLevelFilter,
+  type TelemetryPaneMode,
+  loadTelemetryPreferences,
+  saveTelemetryPreferences,
+} from '../utils/preferences';
 
 interface PodTelemetryWindowProps {
   pods: K8sPod[];
@@ -22,9 +28,6 @@ interface PodTelemetryWindowProps {
   onAskMcp: (prompt: string) => void;
   onClose?: () => void;
 }
-
-type TelemetryPaneMode = 'split' | 'metrics' | 'logs';
-type LogLevelFilter = 'ALL' | 'INFO' | 'WARN' | 'ERROR';
 
 function MetricSparkChart({
   title,
@@ -134,13 +137,18 @@ export function PodTelemetryWindow({
   onAskMcp,
   onClose,
 }: PodTelemetryWindowProps) {
-  const [paneMode, setPaneMode] = useState<TelemetryPaneMode>('split');
+  const initialPrefs = useMemo(() => loadTelemetryPreferences(), []);
+  const [paneMode, setPaneMode] = useState<TelemetryPaneMode>(initialPrefs.paneMode);
   const [selectedContainer, setSelectedContainer] = useState<string>('all');
-  const [levelFilter, setLevelFilter] = useState<LogLevelFilter>('ALL');
+  const [levelFilter, setLevelFilter] = useState<LogLevelFilter>(initialPrefs.levelFilter);
   const [logSearch, setLogSearch] = useState('');
   const [paused, setPaused] = useState(false);
   const [frozenLogs, setFrozenLogs] = useState<PodLogEntry[] | null>(null);
   const [clearedBeforeId, setClearedBeforeId] = useState<string | null>(null);
+
+  useEffect(() => {
+    saveTelemetryPreferences({ paneMode, levelFilter });
+  }, [paneMode, levelFilter]);
 
   const logScrollRef = useRef<HTMLDivElement | null>(null);
 

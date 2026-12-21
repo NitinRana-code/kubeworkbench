@@ -21,6 +21,13 @@ import type {
   McpElicitationRequest,
   PodLogEntry,
 } from './types/k8s';
+import {
+  type ChatDock,
+  loadThemePreference,
+  loadWorkspacePreferences,
+  saveThemePreference,
+  saveWorkspacePreferences,
+} from './utils/preferences';
 
 function pickInitialPodId(cluster: K8sClusterState | null, namespace: string): string | null {
   const pods = cluster?.namespaces[namespace]?.pods ?? [];
@@ -41,49 +48,40 @@ function pickDefaultNamespace(summary: K8sClusterSummary | undefined): string {
   return anyActive ?? summary.namespaces[0];
 }
 
-type ChatDock = 'right' | 'left' | 'bottom';
 type ResizeDragKind = 'workspace-vertical' | 'chat-horizontal' | 'chat-vertical';
 
 export default function App() {
   const sessionIdRef = useRef(`sess-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+  const initialWorkspacePrefs = useMemo(() => loadWorkspacePreferences(), []);
 
-  const [theme, setTheme] = useState<ThemeMode>(() => {
-    try {
-      return localStorage.getItem('kubecontext-theme') === 'dark' ? 'dark' : 'light';
-    } catch {
-      return 'light';
-    }
-  });
+  const [theme, setTheme] = useState<ThemeMode>(() => loadThemePreference());
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
-    try {
-      localStorage.setItem('kubecontext-theme', theme);
-    } catch {
-      // ignore storage failure
-    }
+    saveThemePreference(theme);
   }, [theme]);
 
   const [clusters, setClusters] = useState<K8sClusterSummary[]>([]);
-  const [activeClusterId, setActiveClusterId] = useState<string>('prod-us-east-1');
-  const [activeNamespace, setActiveNamespace] = useState<string>('production');
+  const [activeClusterId, setActiveClusterId] = useState<string>(initialWorkspacePrefs.activeClusterId);
+  const [activeNamespace, setActiveNamespace] = useState<string>(initialWorkspacePrefs.activeNamespace);
   const [clusterState, setClusterState] = useState<K8sClusterState | null>(null);
 
-  const [selectedPodId, setSelectedPodId] = useState<string | null>('pod-checkout-3');
+  const [selectedPodId, setSelectedPodId] = useState<string | null>(() =>
+    initialWorkspacePrefs.activeClusterId === 'prod-us-east-1' &&
+    initialWorkspacePrefs.activeNamespace === 'production'
+      ? 'pod-checkout-3'
+      : null
+  );
   const [podLogs, setPodLogs] = useState<PodLogEntry[]>([]);
 
-  const [activeFocus, setActiveFocus] = useState<WorkspaceFocus>('split');
-  const [openPanes, setOpenPanes] = useState<OpenPanesState>({
-    topology: true,
-    telemetry: true,
-    chat: true,
-  });
+  const [activeFocus, setActiveFocus] = useState<WorkspaceFocus>(initialWorkspacePrefs.activeFocus);
+  const [openPanes, setOpenPanes] = useState<OpenPanesState>(initialWorkspacePrefs.openPanes);
 
   // Drag-resizable split dimensions & MCP Chat dock position
-  const [topPanePct, setTopPanePct] = useState<number>(54);
-  const [chatWidthPx, setChatWidthPx] = useState<number>(400);
-  const [chatHeightPx, setChatHeightPx] = useState<number>(320);
-  const [chatDock, setChatDock] = useState<ChatDock>('right');
+  const [topPanePct, setTopPanePct] = useState<number>(initialWorkspacePrefs.topPanePct);
+  const [chatWidthPx, setChatWidthPx] = useState<number>(initialWorkspacePrefs.chatWidthPx);
+  const [chatHeightPx, setChatHeightPx] = useState<number>(initialWorkspacePrefs.chatHeightPx);
+  const [chatDock, setChatDock] = useState<ChatDock>(initialWorkspacePrefs.chatDock);
   const [activeDrag, setActiveDrag] = useState<ResizeDragKind | null>(null);
   const [dockDrag, setDockDrag] = useState<{
     active: boolean;
@@ -96,9 +94,35 @@ export default function App() {
   const mainAreaRef = useRef<HTMLElement | null>(null);
   const leftColumnRef = useRef<HTMLDivElement | null>(null);
 
-  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(
+    initialWorkspacePrefs.desktopSidebarOpen
+  );
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [contextModalOpen, setContextModalOpen] = useState(false);
+
+  useEffect(() => {
+    saveWorkspacePreferences({
+      activeClusterId,
+      activeNamespace,
+      activeFocus,
+      openPanes,
+      topPanePct,
+      chatWidthPx,
+      chatHeightPx,
+      chatDock,
+      desktopSidebarOpen,
+    });
+  }, [
+    activeClusterId,
+    activeNamespace,
+    activeFocus,
+    openPanes,
+    topPanePct,
+    chatWidthPx,
+    chatHeightPx,
+    chatDock,
+    desktopSidebarOpen,
+  ]);
 
   const handleToggleSidebar = () => {
     if (window.innerWidth >= 1024) {
@@ -250,12 +274,22 @@ export default function App() {
       const data = await res.json();
       const list = (data.clusters ?? []) as K8sClusterSummary[];
       setClusters(list);
-      if (list.length > 0 && !list.some((c) => c.id === activeClusterIdRef.current)) {
-        const first = list[0];
-        setActiveClusterId(first.id);
-        setActiveNamespace(pickDefaultNamespace(first));
-        setSelectedPodId(null);
-        setPodLogs([]);
+      if (list.length > 0) {
+        const matched = list.find((c) => c.id === activeClusterIdRef.current);
+        if (!matched) {
+          const first = list[0];
+          setActiveClusterId(first.id);
+          setActiveNamespace(pickDefaultNamespace(first));
+          setSelectedPodId(null);
+          setPodLogs([]);
+        } else if (
+          matched.namespaces.length > 0 &&
+          !matched.namespaces.includes(activeNamespaceRef.current)
+        ) {
+          setActiveNamespace(pickDefaultNamespace(matched));
+          setSelectedPodId(null);
+          setPodLogs([]);
+        }
       }
     } catch {
       // ignore transient network errors on initial fetch
@@ -340,13 +374,23 @@ export default function App() {
         if (msgType === 'clusters:update') {
           const list = (msg.clusters ?? []) as K8sClusterSummary[];
           setClusters(list);
-          if (list.length > 0 && !list.some((c) => c.id === activeClusterIdRef.current)) {
-            const first = list[0];
-            const nextNs = pickDefaultNamespace(first);
-            setActiveClusterId(first.id);
-            setActiveNamespace(nextNs);
-            setSelectedPodId(null);
-            setPodLogs([]);
+          if (list.length > 0) {
+            const matched = list.find((c) => c.id === activeClusterIdRef.current);
+            if (!matched) {
+              const first = list[0];
+              const nextNs = pickDefaultNamespace(first);
+              setActiveClusterId(first.id);
+              setActiveNamespace(nextNs);
+              setSelectedPodId(null);
+              setPodLogs([]);
+            } else if (
+              matched.namespaces.length > 0 &&
+              !matched.namespaces.includes(activeNamespaceRef.current)
+            ) {
+              setActiveNamespace(pickDefaultNamespace(matched));
+              setSelectedPodId(null);
+              setPodLogs([]);
+            }
           }
           return;
         }

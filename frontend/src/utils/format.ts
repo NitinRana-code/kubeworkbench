@@ -104,8 +104,9 @@ function getStatusSeverityRank(status: ResourceStatus): number {
 export function buildTopologyGraph(
   cluster: K8sClusterState,
   namespaceName: string,
-  options: { showNodes: boolean; showConfigs: boolean }
+  options: { showNodes: boolean; showConfigs: boolean; showPvcs?: boolean }
 ): { nodes: TopologyNode[]; edges: TopologyEdge[] } {
+  const showPvcs = options.showPvcs ?? true;
   const ns = cluster.namespaces[namespaceName];
   if (!ns) return { nodes: [], edges: [] };
 
@@ -323,10 +324,22 @@ export function buildTopologyGraph(
     }
   });
 
-  // Column 4: ConfigMaps & Secrets, Column 5: PersistentVolumeClaims (if showConfigs)
-  if (options.showConfigs) {
+  // Columns 4+: ConfigMaps/Secrets/SAs (showConfigs), PVCs (showPvcs), and Cluster Nodes (showNodes)
+  const isPvcConfig = (kind: string) => kind === 'PersistentVolumeClaim' || kind === 'PVC';
+  const visibleConfigItems = ns.configs.filter((cfg) =>
+    isPvcConfig(cfg.kind) ? showPvcs : options.showConfigs
+  );
+  const hasNonPvcConfigs = visibleConfigItems.some((cfg) => !isPvcConfig(cfg.kind));
+  const hasPvcs = visibleConfigItems.some((cfg) => isPvcConfig(cfg.kind));
+
+  let nextDynamicCol = 4;
+  const configCol = hasNonPvcConfigs ? nextDynamicCol++ : -1;
+  const pvcCol = hasPvcs ? nextDynamicCol++ : -1;
+  const nodeCol = options.showNodes ? nextDynamicCol++ : -1;
+
+  if (visibleConfigItems.length > 0) {
     const configBarycenter = new Map<string, number>();
-    for (const cfg of ns.configs) {
+    for (const cfg of visibleConfigItems) {
       const refRows: number[] = [];
       for (const w of sortedWorkloads) {
         const refs = [
@@ -356,7 +369,7 @@ export function buildTopologyGraph(
       }
     }
 
-    const sortedConfigs = [...ns.configs].sort((a, b) => {
+    const sortedConfigs = [...visibleConfigItems].sort((a, b) => {
       const ba = configBarycenter.get(a.id);
       const bb = configBarycenter.get(b.id);
       if (ba !== undefined && bb === undefined) return -1;
@@ -373,9 +386,9 @@ export function buildTopologyGraph(
     let pvcRow = 0;
 
     sortedConfigs.forEach((cfg) => {
-      const isPvc = cfg.kind === 'PersistentVolumeClaim' || cfg.kind === 'PVC';
+      const isPvc = isPvcConfig(cfg.kind);
       const nodeKind = isPvc ? 'PVC' : cfg.kind;
-      const col = isPvc ? 5 : 4;
+      const col = isPvc ? pvcCol : configCol;
       const row = isPvc ? pvcRow++ : cmRow++;
 
       nodes.push({
@@ -432,10 +445,8 @@ export function buildTopologyGraph(
     });
   }
 
-  // Column 6 (or 4 when configs hidden): Worker & Control-Plane Nodes
-  if (options.showNodes) {
-    const hasConfigs = ns.configs.length > 0;
-    const nodeCol = options.showConfigs && hasConfigs ? 6 : 4;
+  // Rightmost isolated infrastructure column: Worker & Control-Plane Nodes
+  if (options.showNodes && nodeCol >= 0) {
     const usedNodeNames = new Set(sortedPods.map((p) => p.nodeName));
     const sortedClusterNodes = [...cluster.nodes].sort((a, b) => a.name.localeCompare(b.name));
     let nodeRow = 0;

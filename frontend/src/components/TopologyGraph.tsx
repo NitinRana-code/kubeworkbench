@@ -30,6 +30,12 @@ import type {
   TopologyNode,
 } from '../types/k8s';
 import { buildTopologyGraph, getStatusTone } from '../utils/format';
+import {
+  type TopologyCompactPreference,
+  type TopologyFilterMode,
+  loadTopologyPreferences,
+  saveTopologyPreferences,
+} from '../utils/preferences';
 
 interface TopologyGraphProps {
   cluster: K8sClusterState | null;
@@ -41,10 +47,11 @@ interface TopologyGraphProps {
   onClose?: () => void;
 }
 
-type ViewFilterMode = 'all' | 'linked' | 'issues';
+type ViewFilterMode = TopologyFilterMode;
 
 const PADDING_X = 44;
 const PADDING_Y = 58;
+const NODE_ZONE_EXTRA_GAP = 48;
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 1.65;
 const DRAG_THRESHOLD_PX = 5;
@@ -391,16 +398,33 @@ export function TopologyGraph({
   onAskMcp,
   onClose,
 }: TopologyGraphProps) {
-  const [showNodes, setShowNodes] = useState(true);
-  const [showConfigs, setShowConfigs] = useState(true);
-  const [showLegend, setShowLegend] = useState(true);
-  const [showMinimap, setShowMinimap] = useState(true);
-  const [compactMode, setCompactMode] = useState(false);
-  const [filterMode, setFilterMode] = useState<ViewFilterMode>('all');
+  const initialPrefs = useMemo(() => loadTopologyPreferences(), []);
+
+  const [showNodes, setShowNodes] = useState(initialPrefs.showNodes);
+  const [showConfigs, setShowConfigs] = useState(initialPrefs.showConfigs);
+  const [showPvcs, setShowPvcs] = useState(initialPrefs.showPvcs);
+  const [showLegend, setShowLegend] = useState(initialPrefs.showLegend);
+  const [showMinimap, setShowMinimap] = useState(initialPrefs.showMinimap);
+  const [compactPreference, setCompactPreference] = useState<TopologyCompactPreference>(
+    initialPrefs.compactPreference
+  );
+  const [filterMode, setFilterMode] = useState<ViewFilterMode>(initialPrefs.filterMode);
   const [searchQuery, setSearchQuery] = useState('');
   const [matchCursor, setMatchCursor] = useState(0);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+
+  useEffect(() => {
+    saveTopologyPreferences({
+      showNodes,
+      showConfigs,
+      showPvcs,
+      showLegend,
+      showMinimap,
+      compactPreference,
+      filterMode,
+    });
+  }, [showNodes, showConfigs, showPvcs, showLegend, showMinimap, compactPreference, filterMode]);
 
   const [zoom, setZoom] = useState(0.88);
   const [pan, setPan] = useState({ x: 18, y: 12 });
@@ -454,35 +478,40 @@ export function TopologyGraph({
 
   const { nodes: rawNodes, edges: rawEdges } = useMemo(() => {
     if (!cluster) return { nodes: [], edges: [] };
-    return buildTopologyGraph(cluster, namespace, { showNodes, showConfigs });
-  }, [cluster, namespace, showNodes, showConfigs]);
+    return buildTopologyGraph(cluster, namespace, { showNodes, showConfigs, showPvcs });
+  }, [cluster, namespace, showNodes, showConfigs, showPvcs]);
 
-  useEffect(() => {
-    setCustomPositions({});
-    setSelectedNodeId(null);
-    setHoveredNodeId(null);
-    setFilterMode('all');
-    setMatchCursor(0);
-    const shouldCompact = rawNodes.length > 18;
-    setCompactMode(shouldCompact);
-    const initialZoom = shouldCompact ? 0.86 : 0.88;
-    const initialPan = { x: 18, y: 12 };
-    setZoom(initialZoom);
-    setPan(initialPan);
-    zoomRef.current = initialZoom;
-    panRef.current = initialPan;
-    setPointerAction(null);
-    setDraggingNodeId(null);
-    dragStateRef.current = null;
-    document.body.style.cursor = '';
-  }, [cluster?.id, namespace]);
+  const compactMode =
+    compactPreference === 'compact'
+      ? true
+      : compactPreference === 'expanded'
+      ? false
+      : rawNodes.length > 18;
 
-  // Auto-toggle compact when switching to a big namespace
+  const prevContextKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (rawNodes.length > 22) {
-      setCompactMode(true);
+    const contextKey = `${cluster?.id ?? ''}::${namespace}`;
+    const isInitialMount = prevContextKeyRef.current === null;
+    const contextChanged = prevContextKeyRef.current !== contextKey;
+    prevContextKeyRef.current = contextKey;
+
+    if (!isInitialMount && contextChanged) {
+      setCustomPositions({});
+      setSelectedNodeId(null);
+      setHoveredNodeId(null);
+      setMatchCursor(0);
+      const initialZoom = compactMode ? 0.86 : 0.88;
+      const initialPan = { x: 18, y: 12 };
+      setZoom(initialZoom);
+      setPan(initialPan);
+      zoomRef.current = initialZoom;
+      panRef.current = initialPan;
+      setPointerAction(null);
+      setDraggingNodeId(null);
+      dragStateRef.current = null;
+      document.body.style.cursor = '';
     }
-  }, [rawNodes.length]);
+  }, [cluster?.id, namespace, compactMode]);
 
   useEffect(() => {
     if (selectedPodId) {
@@ -527,9 +556,15 @@ export function TopologyGraph({
     [rawNodes]
   );
 
-  // Filter nodes & repack rows per column cleanly for Linked / Issues filters
-  const { nodes, edges } = useMemo(() => {
+  // Filter nodes & repack rows/columns cleanly so PVCs, Configs, and Cluster Nodes never collide
+  const { nodes, edges, visibleColumns, nodeZoneDividerX } = useMemo(() => {
     let activeSet: Set<string> | null = null;
+    const isAuxiliaryConfigOrStorage = (kind: ResourceKind) =>
+      kind === 'ConfigMap' ||
+      kind === 'Secret' ||
+      kind === 'PVC' ||
+      kind === 'PersistentVolumeClaim' ||
+      kind === 'ServiceAccount';
 
     if (filterMode === 'linked') {
       const linked = new Set<string>();
@@ -540,7 +575,7 @@ export function TopologyGraph({
       // Keep Ingress/Services/Workloads/Pods/Nodes even if standalone; filter unlinked Configs/Secrets/PVCs/SAs
       activeSet = new Set(
         rawNodes
-          .filter((n) => linked.has(n.id) || n.column !== 4)
+          .filter((n) => linked.has(n.id) || !isAuxiliaryConfigOrStorage(n.kind))
           .map((n) => n.id)
       );
     } else if (filterMode === 'issues') {
@@ -571,17 +606,76 @@ export function TopologyGraph({
     }
 
     const filtered = activeSet ? rawNodes.filter((n) => activeSet!.has(n.id)) : rawNodes;
+    const hasConfigGroup = filtered.some(
+      (n) => n.kind === 'ConfigMap' || n.kind === 'Secret' || n.kind === 'ServiceAccount'
+    );
+    const hasPvcGroup = filtered.some(
+      (n) => n.kind === 'PVC' || n.kind === 'PersistentVolumeClaim'
+    );
+    const hasNodeGroup = filtered.some((n) => n.kind === 'Node');
+
+    let nextDynCol = 4;
+    const dynConfigCol = hasConfigGroup ? nextDynCol++ : -1;
+    const dynPvcCol = hasPvcGroup ? nextDynCol++ : -1;
+    const dynNodeCol = hasNodeGroup ? nextDynCol++ : -1;
+
     const colRowCounter = new Map<number, number>();
     const repackedNodes: TopologyNode[] = filtered.map((n) => {
-      const nextRow = colRowCounter.get(n.column) ?? 0;
-      colRowCounter.set(n.column, nextRow + 1);
-      return activeSet ? { ...n, row: nextRow } : n;
+      let targetCol = n.column;
+      if (n.kind === 'ConfigMap' || n.kind === 'Secret' || n.kind === 'ServiceAccount') {
+        targetCol = dynConfigCol;
+      } else if (n.kind === 'PVC' || n.kind === 'PersistentVolumeClaim') {
+        targetCol = dynPvcCol;
+      } else if (n.kind === 'Node') {
+        targetCol = dynNodeCol;
+      }
+      const nextRow = colRowCounter.get(targetCol) ?? 0;
+      colRowCounter.set(targetCol, nextRow + 1);
+      return activeSet || targetCol !== n.column ? { ...n, column: targetCol, row: nextRow } : n;
     });
 
     const nodeIds = new Set(repackedNodes.map((n) => n.id));
     const filteredEdges = rawEdges.filter((e) => nodeIds.has(e.source) && nodeIds.has(e.target));
-    return { nodes: repackedNodes, edges: filteredEdges };
-  }, [rawNodes, rawEdges, filterMode]);
+
+    const cols: Array<{ title: string; cls: string; x: number }> = BASE_COLUMNS.map((c, idx) => ({
+      ...c,
+      x: PADDING_X + idx * colGap,
+    }));
+
+    if (dynConfigCol >= 0) {
+      cols.push({
+        title: 'Config, Secrets & RBAC',
+        cls: 'text-cyan-700 dark:text-cyan-400 border-cyan-200 dark:border-cyan-800/70',
+        x: PADDING_X + dynConfigCol * colGap,
+      });
+    }
+    if (dynPvcCol >= 0) {
+      cols.push({
+        title: 'Storage (PVCs)',
+        cls: 'text-teal-700 dark:text-teal-400 border-teal-200 dark:border-teal-800/70',
+        x: PADDING_X + dynPvcCol * colGap,
+      });
+    }
+
+    let dividerX: number | null = null;
+    if (dynNodeCol >= 0) {
+      const nodeX = PADDING_X + dynNodeCol * colGap + NODE_ZONE_EXTRA_GAP;
+      const prevColRightX = PADDING_X + (dynNodeCol - 1) * colGap + nodeWidth;
+      dividerX = Math.round((prevColRightX + nodeX) / 2);
+      cols.push({
+        title: 'Cluster Nodes',
+        cls: 'text-violet-700 dark:text-violet-400 border-violet-200 dark:border-violet-800/70',
+        x: nodeX,
+      });
+    }
+
+    return {
+      nodes: repackedNodes,
+      edges: filteredEdges,
+      visibleColumns: cols,
+      nodeZoneDividerX: dividerX,
+    };
+  }, [rawNodes, rawEdges, filterMode, colGap, nodeWidth]);
 
   const nodePositions = useMemo(() => {
     const map: Record<string, { x: number; y: number }> = {};
@@ -600,14 +694,15 @@ export function TopologyGraph({
         const colH = count * rowGap;
         // For tall graphs (> 10 rows), keep columns top-aligned so users don't scroll down through empty air
         const offsetY = maxRows > 10 ? 0 : Math.max(0, (totalH - colH) / 2);
+        const colX = visibleColumns[n.column]?.x ?? PADDING_X + n.column * colGap;
         map[n.id] = {
-          x: PADDING_X + n.column * colGap,
+          x: colX,
           y: PADDING_Y + offsetY + n.row * rowGap,
         };
       }
     }
     return map;
-  }, [nodes, customPositions, colGap, rowGap]);
+  }, [nodes, customPositions, visibleColumns, colGap, rowGap]);
 
   const activeId = hoveredNodeId ?? selectedNodeId;
   const { highlightedNodes, highlightedEdges } = useMemo(() => {
@@ -673,26 +768,9 @@ export function TopologyGraph({
 
   const selectedNode: TopologyNode | undefined = nodes.find((n) => n.id === selectedNodeId);
 
-  const visibleColumns = useMemo(() => {
-    const cols = [...BASE_COLUMNS];
-    if (showConfigs) {
-      cols.push({
-        title: 'Config, Secrets & RBAC',
-        cls: 'text-cyan-700 dark:text-cyan-400 border-cyan-200 dark:border-cyan-800/70',
-      });
-    }
-    if (showNodes) {
-      cols.push({
-        title: 'Cluster Nodes',
-        cls: 'text-violet-700 dark:text-violet-400 border-violet-200 dark:border-violet-800/70',
-      });
-    }
-    return cols;
-  }, [showConfigs, showNodes]);
-
   const hasCustomLayout = Object.keys(customPositions).length > 0;
   const { canvasWidth, canvasHeight } = useMemo(() => {
-    let maxNodeX = PADDING_X * 2 + visibleColumns.length * colGap;
+    let maxNodeX = PADDING_X * 2 + visibleColumns.length * colGap + NODE_ZONE_EXTRA_GAP;
     let maxNodeY = 520;
     for (const pos of Object.values(nodePositions)) {
       maxNodeX = Math.max(maxNodeX, pos.x + nodeWidth + 96);
@@ -1125,7 +1203,18 @@ export function TopologyGraph({
             </button>
             <button
               type="button"
-              onClick={() => setCompactMode((v) => !v)}
+              onClick={() => setShowPvcs((v) => !v)}
+              className={`px-2 py-1 rounded text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                showPvcs
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-medium shadow-2xs'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              PVCs
+            </button>
+            <button
+              type="button"
+              onClick={() => setCompactPreference(compactMode ? 'expanded' : 'compact')}
               title="Toggle compact card density for large namespaces"
               className={`px-2 py-1 rounded text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 compactMode
@@ -1283,11 +1372,11 @@ export function TopologyGraph({
           className="relative"
         >
           {/* Column Headers */}
-          {visibleColumns.map((col, colIdx) => (
+          {visibleColumns.map((col) => (
             <div
               key={col.title}
               style={{
-                left: PADDING_X + colIdx * colGap,
+                left: col.x,
                 top: 16,
                 width: nodeWidth,
               }}
@@ -1303,6 +1392,17 @@ export function TopologyGraph({
             height={canvasHeight}
             className="absolute inset-0 pointer-events-none"
           >
+            {nodeZoneDividerX !== null && (
+              <line
+                x1={nodeZoneDividerX}
+                y1={14}
+                x2={nodeZoneDividerX}
+                y2={canvasHeight - 28}
+                stroke={isDark ? 'rgba(139, 92, 246, 0.28)' : 'rgba(124, 58, 237, 0.22)'}
+                strokeWidth={1.5}
+                strokeDasharray="6 6"
+              />
+            )}
             <defs>
               {[
                 { id: 'arrow-muted', fill: isDark ? '#475569' : '#94A3B8' },
