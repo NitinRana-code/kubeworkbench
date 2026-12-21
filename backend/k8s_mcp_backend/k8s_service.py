@@ -56,7 +56,7 @@ class K8sService:
     def tick(self) -> None:
         if not self.use_live:
             self.fallback_store.tick()
-            for cid in list(self.fallback_store.clusters.keys()):
+            for cid in self.fallback_store.get_cluster_ids():
                 self._emit_change(cid, "__metrics__")
 
     def get_cluster_summaries(self) -> List[Dict[str, Any]]:

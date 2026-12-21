@@ -246,6 +246,9 @@ async function startServer() {
     }
 
     const transport = backend.isHttps ? https : http;
+    const isMcpRoute = req.originalUrl.startsWith('/api/mcp');
+    const proxyTimeoutMs = isMcpRoute ? 60000 : 20000;
+
     const proxyReq = transport.request(
       {
         host: backend.host,
@@ -263,16 +266,36 @@ async function startServer() {
       }
     );
 
-    proxyReq.on('error', (err) => {
+    proxyReq.setTimeout(proxyTimeoutMs, () => {
+      proxyReq.destroy(new Error(`Upstream timeout after ${proxyTimeoutMs}ms`));
       if (!res.headersSent) {
+        res.status(504).json({
+          error: `Backend API timed out at ${backend.displayUrl} after ${proxyTimeoutMs}ms.`,
+        });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
+
+    proxyReq.on('error', (err) => {
+      if (!res.headersSent && !res.writableEnded) {
         res.status(502).json({
           error: `Backend API unreachable at ${backend.displayUrl} (${err.message}). Start the backend separately from ./backend.`,
         });
       }
     });
 
-    req.on('error', () => {
-      proxyReq.destroy();
+    const abortUpstream = () => {
+      if (!proxyReq.destroyed) {
+        proxyReq.destroy();
+      }
+    };
+    req.on('error', abortUpstream);
+    req.on('aborted', abortUpstream);
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortUpstream();
+      }
     });
 
     req.pipe(proxyReq, { end: true });

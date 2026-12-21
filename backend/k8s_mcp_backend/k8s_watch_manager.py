@@ -1019,15 +1019,41 @@ class ClusterWatchCache:
             if namespace_filter and namespace_filter in ns_items and namespace_filter not in ns_names:
                 ns_names.insert(0, namespace_filter)
 
-            namespaces: Dict[str, Any] = {}
-            namespace_pod_counts: Dict[str, int] = {}
+            namespace_pod_counts: Dict[str, int] = {ns_name: 0 for ns_name in ns_items}
             degraded = False
+            for (pod_ns, _), p in self.pods.items():
+                namespace_pod_counts[pod_ns] = namespace_pod_counts.get(pod_ns, 0) + 1
+                if p.status:
+                    phase = p.status.phase or "Pending"
+                    if phase not in ("Running", "Succeeded"):
+                        degraded = True
+                    for cs in (p.status.container_statuses or []):
+                        if cs.state and cs.state.waiting and cs.state.waiting.reason:
+                            degraded = True
+
+            target_ns_set = (
+                {namespace_filter}
+                if (namespace_filter and namespace_filter in ns_items)
+                else set(ns_names)
+            )
+            namespaces: Dict[str, Any] = {}
             for ns_name in ns_names:
-                snap = self.get_namespace_snapshot(ns_name)
-                namespaces[ns_name] = snap
-                namespace_pod_counts[ns_name] = len(snap["pods"])
-                if any(p["status"] in ("CrashLoopBackOff", "Pending", "Degraded") for p in snap["pods"]):
-                    degraded = True
+                if ns_name in target_ns_set:
+                    snap = self.get_namespace_snapshot(ns_name)
+                    namespaces[ns_name] = snap
+                    namespace_pod_counts[ns_name] = len(snap["pods"])
+                    if any(p["status"] in ("CrashLoopBackOff", "Pending", "Degraded") for p in snap["pods"]):
+                        degraded = True
+                else:
+                    namespaces[ns_name] = {
+                        "name": ns_name,
+                        "status": "Active",
+                        "ingresses": [],
+                        "services": [],
+                        "workloads": [],
+                        "pods": [],
+                        "configs": [],
+                    }
 
             return {
                 "id": self.cluster_id,

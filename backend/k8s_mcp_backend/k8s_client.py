@@ -853,6 +853,7 @@ class LiveKubernetesClientProvider:
             timestamps=True,
             follow=True,
             _preload_content=False,
+            _request_timeout=(6, 60),
         )
         return resp, (target_container or "app")
 

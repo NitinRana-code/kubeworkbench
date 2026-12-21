@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import copy
 import math
 import random
 import string
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -1163,12 +1165,17 @@ class FallbackClusterStore:
     """In-memory multi-cluster store used only when no kubeconfig/in-cluster API is available."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self.clusters: Dict[str, Dict[str, Any]] = _create_initial_clusters()
         self.pod_logs: Dict[str, List[Dict[str, Any]]] = {}
         self._seq = 1
         self._seed_initial_logs()
         for cluster in self.clusters.values():
             self._recompute_namespace_quotas(cluster)
+
+    def get_cluster_ids(self) -> List[str]:
+        with self._lock:
+            return list(self.clusters.keys())
 
     def _recompute_namespace_quotas(self, cluster: Dict[str, Any]) -> None:
         cpu_cap = sum(int(n.get("cpuCapacityMillicores") or 0) for n in cluster.get("nodes", []))
@@ -1288,6 +1295,10 @@ class FallbackClusterStore:
         return entries
 
     def tick(self) -> None:
+        with self._lock:
+            self._tick_locked()
+
+    def _tick_locked(self) -> None:
         now_iso = _iso_now()
         for cluster in self.clusters.values():
             for ns in cluster["namespaces"].values():
@@ -1398,45 +1409,56 @@ class FallbackClusterStore:
             self._recompute_namespace_quotas(cluster)
 
     def get_cluster_summaries(self) -> List[Dict[str, Any]]:
-        result: List[Dict[str, Any]] = []
-        for c in self.clusters.values():
-            namespaces = list(c["namespaces"].keys())
-            ns_pod_counts = {ns_name: len(ns_obj["pods"]) for ns_name, ns_obj in c["namespaces"].items()}
-            pod_count = sum(ns_pod_counts.values())
-            result.append(
-                {
-                    "id": c["id"],
-                    "name": c["name"],
-                    "contextName": c["contextName"],
-                    "provider": c["provider"],
-                    "region": c["region"],
-                    "k8sVersion": c["k8sVersion"],
-                    "status": c["status"],
-                    "namespaces": namespaces,
-                    "namespacePodCounts": ns_pod_counts,
-                    "nodeCount": len(c["nodes"]),
-                    "podCount": pod_count,
-                }
-            )
-        return result
+        with self._lock:
+            result: List[Dict[str, Any]] = []
+            for c in self.clusters.values():
+                namespaces = list(c["namespaces"].keys())
+                ns_pod_counts = {ns_name: len(ns_obj["pods"]) for ns_name, ns_obj in c["namespaces"].items()}
+                pod_count = sum(ns_pod_counts.values())
+                result.append(
+                    {
+                        "id": c["id"],
+                        "name": c["name"],
+                        "contextName": c["contextName"],
+                        "provider": c["provider"],
+                        "region": c["region"],
+                        "k8sVersion": c["k8sVersion"],
+                        "status": c["status"],
+                        "namespaces": namespaces,
+                        "namespacePodCounts": ns_pod_counts,
+                        "nodeCount": len(c["nodes"]),
+                        "podCount": pod_count,
+                    }
+                )
+            return result
 
     def get_cluster_state(self, cluster_id: str) -> Optional[Dict[str, Any]]:
-        return self.clusters.get(cluster_id)
+        with self._lock:
+            cluster = self.clusters.get(cluster_id)
+            return copy.deepcopy(cluster) if cluster is not None else None
 
     def get_namespace_snapshot(self, cluster_id: str, namespace: str) -> Optional[Dict[str, Any]]:
-        cluster = self.clusters.get(cluster_id)
-        if not cluster:
-            return None
-        return cluster["namespaces"].get(namespace)
+        with self._lock:
+            cluster = self.clusters.get(cluster_id)
+            if not cluster:
+                return None
+            ns = cluster["namespaces"].get(namespace)
+            return copy.deepcopy(ns) if ns is not None else None
 
     def get_pod_by_id(self, cluster_id: str, namespace: str, pod_name_or_id: str) -> Optional[Dict[str, Any]]:
-        ns = self.get_namespace_snapshot(cluster_id, namespace)
-        if not ns:
-            return None
-        return next((p for p in ns["pods"] if p["id"] == pod_name_or_id or p["name"] == pod_name_or_id), None)
+        with self._lock:
+            cluster = self.clusters.get(cluster_id)
+            if not cluster:
+                return None
+            ns = cluster["namespaces"].get(namespace)
+            if not ns:
+                return None
+            pod = next((p for p in ns["pods"] if p["id"] == pod_name_or_id or p["name"] == pod_name_or_id), None)
+            return copy.deepcopy(pod) if pod is not None else None
 
     def get_pod_logs(self, pod_id: str) -> List[Dict[str, Any]]:
-        return list(self.pod_logs.get(pod_id, []))
+        with self._lock:
+            return copy.deepcopy(self.pod_logs.get(pod_id, []))
 
     def _refresh_cluster_health(self, cluster: Dict[str, Any]) -> None:
         degraded = False
@@ -1462,6 +1484,10 @@ class FallbackClusterStore:
         cluster["status"] = "Degraded" if degraded else "Healthy"
 
     def scale_workload(self, cluster_id: str, namespace: str, workload_name: str, replicas: int) -> Dict[str, Any]:
+        with self._lock:
+            return self._scale_workload_locked(cluster_id, namespace, workload_name, replicas)
+
+    def _scale_workload_locked(self, cluster_id: str, namespace: str, workload_name: str, replicas: int) -> Dict[str, Any]:
         cluster = self.clusters.get(cluster_id)
         ns = cluster["namespaces"].get(namespace) if cluster else None
         if not cluster or not ns:
@@ -1535,6 +1561,10 @@ class FallbackClusterStore:
         }
 
     def restart_pod(self, cluster_id: str, namespace: str, pod_name_or_id: str, reason: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            return self._restart_pod_locked(cluster_id, namespace, pod_name_or_id, reason)
+
+    def _restart_pod_locked(self, cluster_id: str, namespace: str, pod_name_or_id: str, reason: Optional[str] = None) -> Dict[str, Any]:
         cluster = self.clusters.get(cluster_id)
         ns = cluster["namespaces"].get(namespace) if cluster else None
         if not cluster or not ns:
@@ -1568,6 +1598,10 @@ class FallbackClusterStore:
         }
 
     def delete_pod(self, cluster_id: str, namespace: str, pod_name_or_id: str, force_replace: bool = True) -> Dict[str, Any]:
+        with self._lock:
+            return self._delete_pod_locked(cluster_id, namespace, pod_name_or_id, force_replace)
+
+    def _delete_pod_locked(self, cluster_id: str, namespace: str, pod_name_or_id: str, force_replace: bool = True) -> Dict[str, Any]:
         cluster = self.clusters.get(cluster_id)
         ns = cluster["namespaces"].get(namespace) if cluster else None
         if not cluster or not ns:
@@ -1627,6 +1661,10 @@ class FallbackClusterStore:
         }
 
     def update_workload_image(self, cluster_id: str, namespace: str, workload_name: str, new_image: str) -> Dict[str, Any]:
+        with self._lock:
+            return self._update_workload_image_locked(cluster_id, namespace, workload_name, new_image)
+
+    def _update_workload_image_locked(self, cluster_id: str, namespace: str, workload_name: str, new_image: str) -> Dict[str, Any]:
         cluster = self.clusters.get(cluster_id)
         ns = cluster["namespaces"].get(namespace) if cluster else None
         if not cluster or not ns:

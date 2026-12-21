@@ -241,9 +241,9 @@ export function Sidebar({
             >
               {namespaces.map((ns) => {
                 const count =
-                  activeCluster?.namespaces[ns]?.pods.length ??
                   activeCluster?.namespacePodCounts?.[ns] ??
                   activeSummary?.namespacePodCounts?.[ns] ??
+                  activeCluster?.namespaces[ns]?.pods.length ??
                   0;
                 return (
                   <option key={ns} value={ns}>

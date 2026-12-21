@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import re
+import socket
 import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -47,6 +48,52 @@ def _validate_k8s_identifier(value: Any, allow_none: bool = True) -> Optional[st
     return cleaned
 
 
+def _force_shutdown_stream_resp(resp: Any) -> None:
+    """Shut down the underlying OS socket without acquiring BufferedReader's I/O lock.
+
+    Calling resp.close() directly on the asyncio event loop while a worker thread is
+    blocked inside resp.readline() deadlocks on io.BufferedReader's C lock and freezes
+    uvicorn across UI reloads. Shutting down the raw socket immediately unblocks
+    readline() so the worker thread can close and release the response itself.
+    """
+    if resp is None:
+        return
+
+    sock = None
+    try:
+        fp = getattr(resp, "_fp", None)
+        if fp is not None:
+            inner_fp = getattr(fp, "fp", None) or fp
+            raw = getattr(inner_fp, "raw", None)
+            if raw is not None:
+                sock = getattr(raw, "_sock", None)
+            if sock is None:
+                sock = getattr(inner_fp, "_sock", None)
+        if sock is None:
+            conn = getattr(resp, "_connection", None) or getattr(resp, "connection", None)
+            if conn is not None:
+                sock = getattr(conn, "sock", None)
+    except Exception:
+        sock = None
+
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+        return
+
+    # Fallback when raw socket handle could not be extracted: close off-loop safely
+    try:
+        resp.close()
+    except Exception:
+        pass
+
+
 @dataclass(eq=False)
 class ClientSubscription:
     websocket: WebSocket
@@ -85,21 +132,19 @@ class ClientSubscription:
         if self.log_resp is not None:
             resp = self.log_resp
             self.log_resp = None
-            try:
-                resp.close()
-            except Exception:
-                pass
-            try:
-                resp.release_conn()
-            except Exception:
-                pass
+            threading.Thread(
+                target=_force_shutdown_stream_resp,
+                args=(resp,),
+                daemon=True,
+                name="k8s-log-unblock",
+            ).start()
         if self.log_task is not None:
             task = self.log_task
             self.log_task = None
             if not task.done():
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+                    await asyncio.wait_for(task, timeout=0.5)
         self.known_log_ids.clear()
 
 
@@ -315,6 +360,10 @@ class WebSocketHub:
                         break
                     resp, container_name = opened
                     sub.log_resp = resp
+                    if stop_event.is_set():
+                        sub.log_resp = None
+                        _force_shutdown_stream_resp(resp)
+                        break
                     _safe_put({"_kind": "connected"})
 
                     while not stop_event.is_set():
@@ -348,16 +397,17 @@ class WebSocketHub:
                 except Exception:
                     break
                 finally:
-                    if sub.log_resp is not None:
+                    sub.log_resp = None
+                    if opened is not None:
+                        opened_resp = opened[0]
                         try:
-                            sub.log_resp.close()
+                            opened_resp.close()
                         except Exception:
                             pass
                         try:
-                            sub.log_resp.release_conn()
+                            opened_resp.release_conn()
                         except Exception:
                             pass
-                        sub.log_resp = None
 
             _safe_put(None)
 
@@ -492,7 +542,7 @@ ws_hub = WebSocketHub()
 async def _telemetry_tick_loop() -> None:
     while True:
         await asyncio.sleep(0.75)
-        k8s_service.tick()
+        await asyncio.to_thread(k8s_service.tick)
 
 
 @asynccontextmanager

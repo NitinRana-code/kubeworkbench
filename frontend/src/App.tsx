@@ -254,6 +254,8 @@ export default function App() {
         const first = list[0];
         setActiveClusterId(first.id);
         setActiveNamespace(pickDefaultNamespace(first));
+        setSelectedPodId(null);
+        setPodLogs([]);
       }
     } catch {
       // ignore transient network errors on initial fetch
@@ -419,16 +421,29 @@ export default function App() {
       };
     };
 
-    connect();
-
-    return () => {
+    const handlePageUnload = () => {
       disposed = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (pingTimer !== null) window.clearInterval(pingTimer);
       if (wsRef.current) {
-        wsRef.current.close();
+        try {
+          wsRef.current.close(1001, 'page unload');
+        } catch {
+          // ignore close failure during unload
+        }
         wsRef.current = null;
       }
+    };
+
+    window.addEventListener('pagehide', handlePageUnload);
+    window.addEventListener('beforeunload', handlePageUnload);
+
+    connect();
+
+    return () => {
+      window.removeEventListener('pagehide', handlePageUnload);
+      window.removeEventListener('beforeunload', handlePageUnload);
+      handlePageUnload();
     };
   }, [fetchClusterSummaries, sendWsSubscribe]);
 
