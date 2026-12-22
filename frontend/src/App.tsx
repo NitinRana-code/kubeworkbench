@@ -19,6 +19,7 @@ import type {
   K8sClusterState,
   K8sClusterSummary,
   McpElicitationRequest,
+  McpServerStatus,
   PodLogEntry,
 } from './types/k8s';
 import {
@@ -135,18 +136,65 @@ export default function App() {
   const [chatLoading, setChatLoading] = useState(false);
   const [elicitationSubmitting, setElicitationSubmitting] = useState(false);
   const [activeElicitation, setActiveElicitation] = useState<McpElicitationRequest | null>(null);
+  const [mcpStatus, setMcpStatus] = useState<McpServerStatus | null>(null);
+  const [mcpSyncing, setMcpSyncing] = useState(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>(() => [
     {
       id: 'welcome-1',
       role: 'assistant',
       content:
-        'Connected to `kubernetes-mcp-server`. Ask me to inspect workloads, analyze pod logs, or execute cluster operations. Any state-changing or ambiguous action will open an explicit confirmation popup.',
+        'MCP Client ready (`http://localhost:8000/mcp`). Ask me to inspect workloads, analyze pod logs, or run tools from your connected MCP server. Any mutating or ambiguous action will open an explicit confirmation popup.',
       timestamp: new Date().toISOString(),
       clusterContext: 'prod-us-east-1',
       namespaceContext: 'production',
     },
   ]);
+
+  const fetchMcpStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/mcp/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as McpServerStatus;
+      setMcpStatus(data);
+    } catch {
+      // Ignore transient polling failures
+    }
+  }, []);
+
+  const handleConnectMcp = useCallback(async (url: string) => {
+    setMcpSyncing(true);
+    try {
+      const res = await fetch('/api/mcp/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as McpServerStatus;
+        setMcpStatus(data);
+      }
+    } finally {
+      setMcpSyncing(false);
+    }
+  }, []);
+
+  const handleRefreshMcp = useCallback(async () => {
+    setMcpSyncing(true);
+    try {
+      const res = await fetch('/api/mcp/refresh', { method: 'POST' });
+      if (res.ok) {
+        const data = (await res.json()) as McpServerStatus;
+        setMcpStatus(data);
+      }
+    } finally {
+      setMcpSyncing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchMcpStatus();
+  }, [fetchMcpStatus]);
 
   // Track <main> container width so split-view resizing works smoothly at any viewport size
   useEffect(() => {
@@ -595,6 +643,9 @@ export default function App() {
       });
 
       const data = await res.json();
+      if (data.mcpStatus) {
+        setMcpStatus(data.mcpStatus as McpServerStatus);
+      }
       if (!res.ok) {
         throw new Error(data.error || 'MCP server request failed.');
       }
@@ -652,6 +703,9 @@ export default function App() {
         }),
       });
       const data = await res.json();
+      if (data.mcpStatus) {
+        setMcpStatus(data.mcpStatus as McpServerStatus);
+      }
       if (!res.ok) {
         throw new Error(data.error || 'Failed to submit input to MCP server.');
       }
@@ -1051,16 +1105,24 @@ export default function App() {
                     namespace={activeNamespace}
                     messages={messages}
                     loading={chatLoading}
+                    mcpStatus={mcpStatus}
+                    mcpSyncing={mcpSyncing}
                     canDragDock={showLeftColumn && activeFocus === 'split'}
                     isDraggingDock={Boolean(dockDrag?.active)}
                     onStartDragDock={handleStartChatDockDrag}
+                    onConnectMcp={handleConnectMcp}
+                    onRefreshMcp={handleRefreshMcp}
                     onSendMessage={handleSendMessage}
                     onClearChat={() =>
                       setMessages([
                         {
                           id: `welcome-${Date.now()}`,
                           role: 'assistant',
-                          content: `Started a fresh MCP session scoped to \`${activeClusterId}\` / \`${activeNamespace}\`.`,
+                          content: `Started a fresh MCP session scoped to \`${activeClusterId}\` / \`${activeNamespace}\`${
+                            mcpStatus?.connected && mcpStatus.serverName
+                              ? ` on \`${mcpStatus.serverName}\` (${mcpStatus.toolCount} tools)`
+                              : ''
+                          }.`,
                           timestamp: new Date().toISOString(),
                           clusterContext: activeClusterId,
                           namespaceContext: activeNamespace,

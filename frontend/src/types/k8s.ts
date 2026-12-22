@@ -270,3 +270,24 @@ export interface ChatMessage {
   elicitationStatus?: 'pending' | 'submitted' | 'cancelled';
   error?: boolean;
 }
+
+export interface McpToolInfo {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  readOnly: boolean;
+  destructive: boolean;
+}
+
+export interface McpServerStatus {
+  connected: boolean;
+  connecting: boolean;
+  url: string;
+  serverName: string | null;
+  serverVersion: string | null;
+  toolCount: number;
+  tools: McpToolInfo[];
+  lastError: string | null;
+  lastSyncedAt: string | null;
+}

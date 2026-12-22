@@ -25,12 +25,7 @@ load_dotenv()
 from k8s_mcp_backend.k8s_client import parse_k8s_log_line
 from k8s_mcp_backend.k8s_service import k8s_service
 from k8s_mcp_backend.k8s_utils import iso_now
-from k8s_mcp_backend.mcp_orchestrator import (
-    extract_api_error_info,
-    handle_mcp_chat,
-    handle_mcp_elicitation_response,
-)
-from k8s_mcp_backend.mcp_server import mcp as mcp_server_instance
+from mcp_module import mcp_client_manager, mcp_router
 
 _SAFE_K8S_NAME_RE = re.compile(r"^[a-zA-Z0-9._:@-]{1,253}$")
 
@@ -552,12 +547,16 @@ async def lifespan(_app: FastAPI):
     k8s_service.set_change_listener(ws_hub.notify_change_threadsafe)
     await asyncio.to_thread(k8s_service.start_watchers)
     tick_task = asyncio.create_task(_telemetry_tick_loop())
+    mcp_sync_task = asyncio.create_task(mcp_client_manager.connect_and_sync())
     try:
         yield
     finally:
         tick_task.cancel()
+        mcp_sync_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await tick_task
+        with contextlib.suppress(asyncio.CancelledError):
+            await mcp_sync_task
         ws_hub.detach_loop()
         k8s_service.set_change_listener(None)
         await asyncio.to_thread(k8s_service.stop_watchers)
@@ -581,21 +580,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-class McpChatRequest(BaseModel):
-    sessionId: str
-    clusterId: str
-    namespace: str
-    selectedPodId: Optional[str] = None
-    message: str
-
-
-class McpRespondRequest(BaseModel):
-    sessionId: str
-    requestId: str
-    submitted: bool
-    values: Optional[Dict[str, Any]] = None
+app.include_router(mcp_router)
 
 
 @app.websocket("/api/ws")
@@ -709,7 +694,7 @@ async def health() -> Dict[str, Any]:
         "ok": True,
         "backend": "k8s-mcp-backend",
         "k8sMode": k8s_service.mode,
-        "mcpServer": mcp_server_instance.name,
+        "mcpStatus": mcp_client_manager.get_status(),
     }
 
 
@@ -740,51 +725,6 @@ async def get_pod_telemetry(cluster_id: str, namespace: str, pod_id: str) -> Dic
         raise HTTPException(status_code=404, detail=f'Pod "{pod_id}" not found in {cluster_id}/{namespace}.')
     logs = await asyncio.to_thread(k8s_service.get_pod_logs, cluster_id, namespace, pod["id"])
     return {"pod": pod, "logs": logs, "k8sMode": k8s_service.mode}
-
-
-@app.post("/api/mcp/chat")
-async def mcp_chat(body: McpChatRequest):
-    if not body.sessionId or not body.clusterId or not body.namespace or not body.message:
-        raise HTTPException(
-            status_code=400,
-            detail="Missing required fields: sessionId, clusterId, namespace, message.",
-        )
-    try:
-        return await asyncio.to_thread(
-            handle_mcp_chat,
-            session_id=body.sessionId,
-            cluster_id=body.clusterId,
-            namespace=body.namespace,
-            message=body.message,
-            selected_pod_id=body.selectedPodId,
-        )
-    except Exception as err:
-        status, message = extract_api_error_info(err)
-        print(f"[k8s-mcp-backend Chat Error] {status}: {message}")
-        return JSONResponse(status_code=status, content={"error": message})
-
-
-@app.post("/api/mcp/respond")
-async def mcp_respond(body: McpRespondRequest):
-    if not body.sessionId or not body.requestId:
-        raise HTTPException(
-            status_code=400,
-            detail="Missing required fields: sessionId, requestId, submitted.",
-        )
-    try:
-        return await asyncio.to_thread(
-            handle_mcp_elicitation_response,
-            session_id=body.sessionId,
-            request_id=body.requestId,
-            submitted=body.submitted,
-            values=body.values,
-        )
-    except ValueError as err:
-        return JSONResponse(status_code=400, content={"error": str(err)})
-    except Exception as err:
-        status, message = extract_api_error_info(err)
-        print(f"[k8s-mcp-backend Respond Error] {status}: {message}")
-        return JSONResponse(status_code=status, content={"error": message})
 
 
 def run() -> None:

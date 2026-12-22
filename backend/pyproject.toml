@@ -19,4 +19,6 @@ dependencies = [
 
 [project.scripts]
 k8s-mcp-api = "k8s_mcp_backend.api:run"
-k8s-mcp-server = "k8s_mcp_backend.mcp_server:run"
+
+[tool.setuptools.packages.find]
+include = ["k8s_mcp_backend*", "mcp_module*"]
