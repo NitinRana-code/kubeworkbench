@@ -56,16 +56,6 @@ const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 1.65;
 const DRAG_THRESHOLD_PX = 5;
 
-function getHandCursorCss(kind: 'grab' | 'grabbing', isDark: boolean): string {
-  const fill = isDark ? '#FACC15' : '#7C3AED';
-  const stroke = isDark ? '#0F172A' : '#FFFFFF';
-  const svg =
-    kind === 'grab'
-      ? `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M10.4 21.2 C8.3 21.2 6.9 20.2 5.8 18.6 L3.3 14.3 A1.35 1.35 0 0 1 5.5 12.7 L7.5 14.3 L7.5 5.8 A1.35 1.35 0 0 1 10.2 5.8 L10.2 10.3 L10.4 4.2 A1.35 1.35 0 0 1 13.1 4.2 L13.1 10.2 L13.3 5.0 A1.35 1.35 0 0 1 16.0 5.0 L16.0 10.8 L16.2 7.2 A1.3 1.3 0 0 1 18.8 7.2 L18.8 15.2 C18.8 18.9 16.2 21.2 12.8 21.2 Z" fill="${fill}" stroke="${stroke}" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/><path d="M10.2 10.3 L10.2 12.4 M13.1 10.2 L13.1 12.4 M16.0 10.8 L16.0 12.6" fill="none" stroke="${stroke}" stroke-width="1.15" stroke-linecap="round"/></svg>`
-      : `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M10.5 21.0 C8.4 21.0 7.0 20.0 6.0 18.5 L4.1 15.2 A1.35 1.35 0 0 1 6.3 13.6 L7.6 14.6 L7.6 9.8 A1.35 1.35 0 0 1 10.3 9.8 L10.3 11.2 L10.5 9.0 A1.35 1.35 0 0 1 13.2 9.0 L13.2 11.0 L13.4 9.3 A1.35 1.35 0 0 1 16.1 9.3 L16.1 11.2 L16.3 10.2 A1.3 1.3 0 0 1 18.9 10.2 L18.9 15.4 C18.9 18.9 16.3 21.0 12.9 21.0 Z" fill="${fill}" stroke="${stroke}" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/><path d="M10.3 11.2 L10.3 13.0 M13.2 11.0 L13.2 13.0 M16.1 11.2 L16.1 13.0" fill="none" stroke="${stroke}" stroke-width="1.15" stroke-linecap="round"/></svg>`;
-  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") 12 12, ${kind}`;
-}
-
 function getHeadlampUrl(clusterId: string, namespace: string, kind: string, name: string): string {
   const kindMap: Record<string, string> = {
     Deployment: 'deployments',
@@ -472,9 +462,7 @@ export function TopologyGraph({
     origZoom: number;
     moved: boolean;
   } | null>(null);
-
-  const grabCursor = useMemo(() => getHandCursorCss('grab', isDark), [isDark]);
-  const grabbingCursor = useMemo(() => getHandCursorCss('grabbing', isDark), [isDark]);
+  const [minimapDragging, setMinimapDragging] = useState(false);
 
   const { nodes: rawNodes, edges: rawEdges } = useMemo(() => {
     if (!cluster) return { nodes: [], edges: [] };
@@ -509,7 +497,7 @@ export function TopologyGraph({
       setPointerAction(null);
       setDraggingNodeId(null);
       dragStateRef.current = null;
-      document.body.style.cursor = '';
+      document.body.classList.remove('is-cursor-grabbing');
     }
   }, [cluster?.id, namespace, compactMode]);
 
@@ -947,6 +935,8 @@ export function TopologyGraph({
       const dy = e.clientY - d.startY;
       if (!d.moved && Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
         d.moved = true;
+        setPointerAction(d.type);
+        document.body.classList.add('is-cursor-grabbing');
         if (d.type === 'node' && d.nodeId) {
           setDraggingNodeId(d.nodeId);
         }
@@ -987,7 +977,8 @@ export function TopologyGraph({
     const handlePointerUp = (e: PointerEvent) => {
       if (minimapDragRef.current && e.pointerId === minimapDragRef.current.pointerId) {
         minimapDragRef.current = null;
-        document.body.style.cursor = '';
+        setMinimapDragging(false);
+        document.body.classList.remove('is-cursor-grabbing');
         setPan(panRef.current);
         return;
       }
@@ -1027,23 +1018,46 @@ export function TopologyGraph({
       dragStateRef.current = null;
       setPointerAction(null);
       setDraggingNodeId(null);
-      document.body.style.cursor = '';
+      document.body.classList.remove('is-cursor-grabbing');
+    };
+
+    const handleWindowBlur = () => {
+      if (panRafRef.current !== null) {
+        window.cancelAnimationFrame(panRafRef.current);
+        panRafRef.current = null;
+      }
+      if (nodeRafRef.current !== null) {
+        window.cancelAnimationFrame(nodeRafRef.current);
+        nodeRafRef.current = null;
+      }
+      if (minimapDragRef.current) {
+        minimapDragRef.current = null;
+        setMinimapDragging(false);
+      }
+      if (dragStateRef.current) {
+        dragStateRef.current = null;
+        setPointerAction(null);
+        setDraggingNodeId(null);
+      }
+      document.body.classList.remove('is-cursor-grabbing');
     };
 
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerUp);
+    window.addEventListener('blur', handleWindowBlur);
     return () => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
+      window.removeEventListener('blur', handleWindowBlur);
       if (panRafRef.current !== null) window.cancelAnimationFrame(panRafRef.current);
       if (nodeRafRef.current !== null) window.cancelAnimationFrame(nodeRafRef.current);
-      document.body.style.cursor = '';
+      document.body.classList.remove('is-cursor-grabbing');
     };
   }, [applyCanvasTransformImmediate, canvasWidth, canvasHeight, viewportSize.width, viewportSize.height]);
 
-  // Smooth wheel zoom toward cursor on GPU
+  // Smooth wheel zoom toward cursor on GPU (normalized across trackpads, optical & notched wheel mice)
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -1052,8 +1066,15 @@ export function TopologyGraph({
       e.preventDefault();
       if (Math.abs(e.deltaY) === 0 && Math.abs(e.deltaX) === 0) return;
 
-      const intensity = e.ctrlKey ? 0.008 : 0.0014;
-      const clampedDelta = Math.max(-120, Math.min(120, e.deltaY));
+      const lineScale =
+        e.deltaMode === WheelEvent.DOM_DELTA_LINE
+          ? 16
+          : e.deltaMode === WheelEvent.DOM_DELTA_PAGE
+          ? viewportSize.height
+          : 1;
+      const normY = e.deltaY * lineScale;
+      const intensity = e.ctrlKey || e.metaKey ? 0.008 : 0.0014;
+      const clampedDelta = Math.max(-140, Math.min(140, normY));
       const scaleFactor = 1 - clampedDelta * intensity;
       zoomAtPoint(zoomRef.current * scaleFactor, e.clientX, e.clientY, true);
     };
@@ -1063,7 +1084,7 @@ export function TopologyGraph({
       el.removeEventListener('wheel', handleWheel);
       if (zoomSyncTimerRef.current !== null) window.clearTimeout(zoomSyncTimerRef.current);
     };
-  }, [zoomAtPoint]);
+  }, [zoomAtPoint, viewportSize.height]);
 
   const showMinimapOverlay = showMinimap && nodes.length > 0;
   const minimapWidth = 176;
@@ -1331,8 +1352,11 @@ export function TopologyGraph({
           if (e.button === 1) {
             e.preventDefault();
           }
-          setPointerAction('pan');
-          document.body.style.cursor = grabbingCursor;
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Pointer capture optional
+          }
           dragStateRef.current = {
             pointerId: e.pointerId,
             type: 'pan',
@@ -1351,9 +1375,10 @@ export function TopologyGraph({
           }
           handleFitView();
         }}
-        className="relative flex-1 overflow-hidden bg-[#F8FAFC] dark:bg-[#0A0F1A] select-none touch-none"
+        className={`relative flex-1 overflow-hidden bg-[#F8FAFC] dark:bg-[#0A0F1A] select-none touch-none ${
+          pointerAction || minimapDragging ? 'cursor-grabbing' : 'cursor-grab'
+        }`}
         style={{
-          cursor: pointerAction ? grabbingCursor : grabCursor,
           backgroundImage: isDark
             ? 'radial-gradient(rgba(148, 163, 184, 0.13) 1px, transparent 1px)'
             : 'radial-gradient(rgba(148, 163, 184, 0.36) 1px, transparent 1px)',
@@ -1499,8 +1524,13 @@ export function TopologyGraph({
                 onPointerDown={(e) => {
                   if (e.button !== 0) return;
                   e.stopPropagation();
-                  setPointerAction('node');
-                  document.body.style.cursor = grabbingCursor;
+                  const target = e.target as HTMLElement | null;
+                  if (target?.closest('button, a')) return;
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  } catch {
+                    // Pointer capture optional
+                  }
                   dragStateRef.current = {
                     pointerId: e.pointerId,
                     type: 'node',
@@ -1534,10 +1564,11 @@ export function TopologyGraph({
                   width: nodeWidth,
                   height: nodeHeight,
                   opacity: dimmed ? 0.24 : 1,
-                  cursor: isBeingDragged || pointerAction ? grabbingCursor : grabCursor,
                 }}
                 className={`absolute rounded-lg border flex flex-col justify-between touch-none focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                   compactMode ? 'px-2.5 py-1.5' : 'px-3 py-2'
+                } ${
+                  isBeingDragged || pointerAction ? 'cursor-grabbing' : 'cursor-grab'
                 } ${
                   pointerAction === 'pan' ? 'pointer-events-none' : ''
                 } ${
@@ -1845,8 +1876,14 @@ export function TopologyGraph({
               onPointerDown={(e) => {
                 if (e.button !== 0) return;
                 e.stopPropagation();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Pointer capture optional
+                }
                 minimapDragRef.current = { pointerId: e.pointerId };
-                document.body.style.cursor = grabbingCursor;
+                setMinimapDragging(true);
+                document.body.classList.add('is-cursor-grabbing');
                 const rect = e.currentTarget.getBoundingClientRect();
                 const ratioX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
                 const ratioY = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
@@ -1859,7 +1896,9 @@ export function TopologyGraph({
                   z
                 );
               }}
-              className="block rounded bg-slate-100/80 dark:bg-[#0A0F1A] border border-slate-200/80 dark:border-slate-800 cursor-crosshair touch-none"
+              className={`block rounded bg-slate-100/80 dark:bg-[#0A0F1A] border border-slate-200/80 dark:border-slate-800 touch-none ${
+                minimapDragging ? 'cursor-grabbing' : 'cursor-grab'
+              }`}
             >
               {nodes.map((n) => {
                 const pos = nodePositions[n.id];

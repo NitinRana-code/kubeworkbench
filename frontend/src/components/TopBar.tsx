@@ -1,4 +1,4 @@
-import { ArrowLeftRight, Menu, PanelLeftOpen } from 'lucide-react';
+import { ArrowLeftRight, LayoutGrid, Menu, PanelLeftOpen } from 'lucide-react';
 import type { WorkspaceFocus } from './Sidebar';
 
 interface TopBarProps {
@@ -6,7 +6,9 @@ interface TopBarProps {
   activeNamespace: string;
   activeFocus: WorkspaceFocus;
   desktopSidebarOpen: boolean;
+  isHomeActive: boolean;
   onToggleSidebar: () => void;
+  onGoHome: () => void;
   onOpenContextModal: () => void;
 }
 
@@ -34,15 +36,17 @@ export function TopBar({
   activeNamespace,
   activeFocus,
   desktopSidebarOpen,
+  isHomeActive,
   onToggleSidebar,
+  onGoHome,
   onOpenContextModal,
 }: TopBarProps) {
   const focusInfo = FOCUS_META[activeFocus];
 
   return (
     <header className="h-14 shrink-0 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0F1624] px-4 sm:px-5 flex items-center justify-between gap-4 sm:gap-8">
-      {/* Zone 1: Universal Sidebar Toggle & Contextual Breadcrumb */}
-      <div className="flex items-center gap-3 min-w-0">
+      {/* Zone 1: Universal Sidebar Toggle, Home Button & Contextual Breadcrumb */}
+      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
         <button
           type="button"
           onClick={onToggleSidebar}
@@ -55,6 +59,24 @@ export function TopBar({
           <Menu className="lg:hidden w-4 h-4" />
           {!desktopSidebarOpen && <PanelLeftOpen className="hidden lg:block w-4 h-4" />}
         </button>
+
+        <button
+          type="button"
+          onClick={onGoHome}
+          disabled={isHomeActive}
+          title={isHomeActive ? 'You are on the default view' : 'Return to default view'}
+          aria-label="Return to default view"
+          className={`inline-flex items-center gap-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            isHomeActive
+              ? 'p-1.5 text-slate-400 dark:text-slate-500 cursor-default'
+              : 'px-2 py-1.5 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-blue-700 dark:hover:text-blue-300 cursor-pointer'
+          }`}
+        >
+          <LayoutGrid className="w-4 h-4 shrink-0" aria-hidden="true" />
+          {!isHomeActive && <span className="hidden sm:inline">Default view</span>}
+        </button>
+
+        <span className="h-4 w-px bg-slate-200 dark:bg-slate-800 shrink-0" aria-hidden="true" />
 
         <div className="flex items-center gap-2 text-xs min-w-0 whitespace-nowrap">
           <span className="font-mono font-medium text-sky-700 dark:text-sky-400 truncate">

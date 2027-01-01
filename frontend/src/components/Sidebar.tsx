@@ -42,6 +42,7 @@ interface SidebarProps {
   onSelectFocus: (focus: WorkspaceFocus) => void;
   onTogglePane: (pane: WorkbenchPaneKey) => void;
   onChangeTheme: (theme: ThemeMode) => void;
+  onGoHome?: () => void;
 }
 
 const WORKSPACE_OPTIONS: Array<{
@@ -138,6 +139,7 @@ export function Sidebar({
   onSelectFocus,
   onTogglePane,
   onChangeTheme,
+  onGoHome,
 }: SidebarProps) {
   const activeSummary = clusters.find((c) => c.id === activeClusterId);
   const namespaces = activeCluster
@@ -165,14 +167,23 @@ export function Sidebar({
     <div className="flex flex-col h-full w-64 bg-gradient-to-b from-white via-slate-50/70 to-indigo-50/35 dark:from-[#0F1624] dark:via-[#0D1322] dark:to-[#0B101D] border-r border-slate-200 dark:border-slate-800 select-none">
       {/* Brand Header */}
       <div className="h-14 shrink-0 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-white/90 dark:bg-[#11192B]">
-        <div className="flex items-center gap-2.5 min-w-0">
+        <button
+          type="button"
+          onClick={() => {
+            onGoHome?.();
+            onCloseMobile();
+          }}
+          title="Return to default view"
+          aria-label="KubeContext — Return to default view"
+          className="flex items-center gap-2.5 min-w-0 rounded-md px-1 py-1 -ml-1 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+        >
           <div className="w-7 h-7 rounded-md bg-gradient-to-br from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-2xs shrink-0">
             <Box className="w-4 h-4" aria-hidden="true" />
           </div>
           <span className="font-display text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap truncate">
             KubeContext
           </span>
-        </div>
+        </button>
 
         <button
           type="button"

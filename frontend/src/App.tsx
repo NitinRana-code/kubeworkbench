@@ -220,6 +220,8 @@ export default function App() {
   // Global pointer handlers for resizing split pane dividers
   useEffect(() => {
     if (!activeDrag) return;
+    const cursorCls = activeDrag === 'chat-horizontal' ? 'is-cursor-col-resize' : 'is-cursor-row-resize';
+    document.body.classList.add(cursorCls);
     const onPointerMove = (e: PointerEvent) => {
       if (activeDrag === 'workspace-vertical' && leftColumnRef.current) {
         const rect = leftColumnRef.current.getBoundingClientRect();
@@ -244,20 +246,27 @@ export default function App() {
     };
     const onPointerUp = () => {
       setActiveDrag(null);
+      document.body.classList.remove(cursorCls);
     };
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
     window.addEventListener('pointercancel', onPointerUp);
+    window.addEventListener('blur', onPointerUp);
     return () => {
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
+      window.removeEventListener('blur', onPointerUp);
+      document.body.classList.remove(cursorCls);
     };
   }, [activeDrag, effectiveHorizontalDock]);
 
   // Global pointer handlers for dragging MCP Chat to dock Left, Right, or Bottom in Split View
   useEffect(() => {
     if (!dockDrag) return;
+    if (dockDrag.active) {
+      document.body.classList.add('is-cursor-grabbing');
+    }
     const onPointerMove = (e: PointerEvent) => {
       const dx = e.clientX - dockDrag.startX;
       const dy = e.clientY - dockDrag.startY;
@@ -286,14 +295,18 @@ export default function App() {
         }
         return null;
       });
+      document.body.classList.remove('is-cursor-grabbing');
     };
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
     window.addEventListener('pointercancel', onPointerUp);
+    window.addEventListener('blur', onPointerUp);
     return () => {
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
+      window.removeEventListener('blur', onPointerUp);
+      document.body.classList.remove('is-cursor-grabbing');
     };
   }, [dockDrag, canSideBySide]);
 
@@ -863,6 +876,7 @@ export default function App() {
         onSelectFocus={handleSelectFocus}
         onTogglePane={handleTogglePane}
         onChangeTheme={setTheme}
+        onGoHome={handleRestoreAllPanes}
       />
 
       {/* Right Content Column */}
@@ -872,7 +886,18 @@ export default function App() {
           activeNamespace={activeNamespace}
           activeFocus={activeFocus}
           desktopSidebarOpen={desktopSidebarOpen}
+          isHomeActive={
+            activeFocus === 'split' &&
+            openPanes.topology &&
+            openPanes.telemetry &&
+            openPanes.chat &&
+            chatDock === 'right' &&
+            topPanePct === 54 &&
+            chatWidthPx === 400 &&
+            chatHeightPx === 320
+          }
           onToggleSidebar={handleToggleSidebar}
+          onGoHome={handleRestoreAllPanes}
           onOpenContextModal={() => setContextModalOpen(true)}
         />
 
