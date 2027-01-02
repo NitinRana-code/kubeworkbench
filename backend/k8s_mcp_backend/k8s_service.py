@@ -63,9 +63,9 @@ class K8sService:
         if self.use_live:
             self.live_provider.set_active_cluster(cluster_id)
 
-    def retry_cluster_sync(self, cluster_id: str) -> None:
+    def retry_cluster_sync(self, cluster_id: str, namespace: Optional[str] = None) -> None:
         if self.use_live:
-            self.live_provider.retry_cluster_sync(cluster_id)
+            self.live_provider.retry_cluster_sync(cluster_id, namespace=namespace)
 
     def get_cluster_summaries(self) -> List[Dict[str, Any]]:
         if self.use_live:

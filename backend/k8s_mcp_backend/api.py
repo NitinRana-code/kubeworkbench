@@ -801,8 +801,8 @@ async def activate_cluster(cluster_id: str) -> Dict[str, Any]:
 
 
 @app.post("/api/clusters/{cluster_id}/retry")
-async def retry_cluster(cluster_id: str) -> Dict[str, Any]:
-    await asyncio.to_thread(k8s_service.retry_cluster_sync, cluster_id)
+async def retry_cluster(cluster_id: str, namespace: Optional[str] = Query(default=None)) -> Dict[str, Any]:
+    await asyncio.to_thread(k8s_service.retry_cluster_sync, cluster_id, namespace)
     clusters = await asyncio.to_thread(k8s_service.get_cluster_summaries)
     return {"ok": True, "clusterId": cluster_id, "clusters": clusters, "k8sMode": k8s_service.mode}
 

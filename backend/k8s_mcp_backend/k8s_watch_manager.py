@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import random
 import socket
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -81,7 +83,18 @@ def is_transient_k8s_error(err: BaseException) -> bool:
     return any(tok in msg for tok in ("connection reset", "connection aborted", "broken pipe", "temporarily unavailable"))
 
 
+def _is_validation_error(err: BaseException) -> bool:
+    """Detect Pydantic v2 ValidationError raised by kubernetes 34+/37+ clients on quirky cluster JSON."""
+    name = type(err).__name__.lower()
+    if "validationerror" in name:
+        return True
+    mod = getattr(type(err), "__module__", "") or ""
+    return "pydantic" in mod and hasattr(err, "errors")
+
+
 def format_sync_error(err: BaseException) -> str:
+    if _is_validation_error(err):
+        return "API response had unexpected fields — loading in tolerant mode"
     if is_timeout_error(err):
         return "API server timed out — retrying with smaller pages"
     if isinstance(err, ApiException):
@@ -91,6 +104,125 @@ def format_sync_error(err: BaseException) -> str:
             return f"API server temporarily unavailable ({err.status}) — retrying"
         return f"API error ({err.status}): {err.reason or 'request failed'}"
     return "Temporary connection issue — retrying"
+
+
+_RAW_MAP_KEYS = frozenset({
+    "labels",
+    "annotations",
+    "data",
+    "binaryData",
+    "stringData",
+    "capacity",
+    "allocatable",
+    "selector",
+    "matchLabels",
+    "requests",
+    "limits",
+    "usage",
+    "hard",
+    "used",
+    "nodeSelector",
+})
+
+_TIMESTAMP_KEYS = frozenset({
+    "creationTimestamp",
+    "startTime",
+    "deletionTimestamp",
+    "lastTransitionTime",
+    "lastHeartbeatTime",
+    "completionTime",
+    "finishedAt",
+    "startedAt",
+})
+
+
+def _snake_to_camel(name: str) -> str:
+    if name in ("_continue", "var_continue"):
+        return "continue"
+    if name == "var_type":
+        return "type"
+    if name == "pod_ip":
+        return "podIP"
+    if name == "cluster_ip":
+        return "clusterIP"
+    if name == "host_ip":
+        return "hostIP"
+    if name == "image_id":
+        return "imageID"
+    if name == "container_id":
+        return "containerID"
+    if name == "api_version":
+        return "apiVersion"
+    parts = name.split("_")
+    return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
+
+
+def _parse_iso_ts(val: Any) -> Any:
+    if not isinstance(val, str):
+        return val
+    try:
+        return datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except Exception:
+        return val
+
+
+class _RawK8sObject:
+    """Lightweight attribute wrapper around raw K8s JSON dicts.
+
+    Used when kubernetes-client's strict Pydantic v2 models reject a page due to a single
+    missing or null field (e.g., V1ContainerStatus.image=None on pending/evicted pods).
+    """
+
+    __slots__ = ("_raw",)
+
+    def __init__(self, raw: Dict[str, Any]) -> None:
+        object.__setattr__(self, "_raw", raw)
+
+    def __getattr__(self, name: str) -> Any:
+        raw = object.__getattribute__(self, "_raw")
+        if name in raw:
+            key = name
+        else:
+            key = _snake_to_camel(name)
+            if key not in raw:
+                return None
+        val = raw.get(key)
+        if val is None:
+            return None
+        if key in _RAW_MAP_KEYS:
+            return val if isinstance(val, dict) else None
+        if key in _TIMESTAMP_KEYS:
+            return _parse_iso_ts(val)
+        if isinstance(val, dict):
+            return _RawK8sObject(val)
+        if isinstance(val, list):
+            return [_RawK8sObject(x) if isinstance(x, dict) else x for x in val]
+        return val
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return object.__getattribute__(self, "_raw").get(key, default)
+
+
+def _fetch_raw_json_page(list_fn: Callable[..., Any], kwargs: Dict[str, Any]) -> _RawK8sObject:
+    raw_kwargs = dict(kwargs)
+    raw_kwargs["_preload_content"] = False
+    resp = list_fn(**raw_kwargs)
+    try:
+        payload = getattr(resp, "data", None)
+        if payload is None and hasattr(resp, "read"):
+            payload = resp.read()
+        if isinstance(payload, bytes):
+            payload = payload.decode("utf-8", errors="replace")
+        parsed = json.loads(payload) if isinstance(payload, str) else payload
+        return _RawK8sObject(parsed if isinstance(parsed, dict) else {})
+    finally:
+        for closer in ("close", "release_conn"):
+            fn = getattr(resp, closer, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
 
 
 def _pod_is_degraded(pod_obj: Any) -> bool:
@@ -131,12 +263,14 @@ def _list_all_paginated(
     max_pages: int = 250,
     max_page_retries: int = 3,
     on_retry: Optional[Callable[[int, int, BaseException], None]] = None,
+    on_page: Optional[Callable[[List[Any]], None]] = None,
 ) -> Tuple[List[Any], Optional[str]]:
     """Fetch all items from a Kubernetes LIST endpoint using limit + _continue chunking.
 
     On slow clusters experiencing timeouts or 5xx responses:
     - Retries the failing page with jittered exponential backoff.
     - Dynamically halves page size (500 -> 250 -> 100 -> 50) on timeout so large pages recover.
+    - Invokes on_page after each fetched chunk so pods and counts appear progressively.
     - Falls back cleanly to a single unpaginated LIST if a wrapper/mock rejects pagination kwargs.
     """
     items: List[Any] = []
@@ -147,6 +281,7 @@ def _list_all_paginated(
 
     page_idx = 0
     restarted_expired = False
+    use_raw_json = False
     while page_idx < max_pages:
         if stop_event is not None and stop_event.is_set():
             break
@@ -162,7 +297,10 @@ def _list_all_paginated(
                 }
                 if continue_token:
                     kwargs["_continue"] = continue_token
-                resp = list_fn(**kwargs)
+                if use_raw_json:
+                    resp = _fetch_raw_json_page(list_fn, kwargs)
+                else:
+                    resp = list_fn(**kwargs)
                 break
             except TypeError:
                 # Compatibility fallback for wrappers rejecting tuple timeouts or pagination kwargs
@@ -170,10 +308,25 @@ def _list_all_paginated(
                     timeout_arg = timeout_arg[1]
                     continue
                 scalar_timeout = timeout_arg if isinstance(timeout_arg, (int, float)) else 45
-                resp = list_fn(_request_timeout=scalar_timeout)
-                page_items = getattr(resp, "items", []) or []
+                if use_raw_json:
+                    resp = _fetch_raw_json_page(list_fn, {"_request_timeout": scalar_timeout})
+                else:
+                    try:
+                        resp = list_fn(_request_timeout=scalar_timeout)
+                    except Exception as inner_err:
+                        if _is_validation_error(inner_err):
+                            use_raw_json = True
+                            resp = _fetch_raw_json_page(list_fn, {"_request_timeout": scalar_timeout})
+                        else:
+                            raise
+                page_items = list(getattr(resp, "items", []) or [])
+                if page_items and on_page is not None:
+                    try:
+                        on_page(page_items)
+                    except Exception:
+                        pass
                 meta = getattr(resp, "metadata", None)
-                return list(page_items), getattr(meta, "resource_version", None)
+                return page_items, getattr(meta, "resource_version", None)
             except ApiException as err:
                 # Expired continue token (410) -> restart pagination once from the beginning
                 if err.status == 410 and continue_token is not None and not restarted_expired:
@@ -195,6 +348,26 @@ def _list_all_paginated(
                     continue
                 raise
             except Exception as err:
+                # Tolerate strict Pydantic v2 ValidationError from kubernetes 34+/37+ clients
+                # by parsing that page directly from JSON so valid pods are never dropped.
+                if _is_validation_error(err) and not use_raw_json:
+                    use_raw_json = True
+                    try:
+                        kwargs = {
+                            "limit": current_limit,
+                            "_request_timeout": timeout_arg,
+                        }
+                        if continue_token:
+                            kwargs["_continue"] = continue_token
+                        resp = _fetch_raw_json_page(list_fn, kwargs)
+                        break
+                    except Exception as raw_err:
+                        if attempt < max_page_retries and is_transient_k8s_error(raw_err):
+                            delay = min(12.0, (1.5 ** attempt) + random.uniform(0.1, 0.6))
+                            if stop_event is not None:
+                                stop_event.wait(delay)
+                            continue
+                        raise
                 if attempt < max_page_retries and is_transient_k8s_error(err):
                     if is_timeout_error(err) and current_limit > MIN_LIST_PAGE_LIMIT:
                         current_limit = max(MIN_LIST_PAGE_LIMIT, current_limit // 2)
@@ -210,15 +383,21 @@ def _list_all_paginated(
             # Restarted due to expired 410 token
             continue
 
-        page_items = getattr(resp, "items", []) or []
+        page_items = list(getattr(resp, "items", []) or [])
         items.extend(page_items)
+
+        if page_items and on_page is not None:
+            try:
+                on_page(page_items)
+            except Exception:
+                pass
 
         meta = getattr(resp, "metadata", None)
         page_rv = getattr(meta, "resource_version", None) if meta else None
         if page_rv:
             rv = page_rv
 
-        next_token = getattr(meta, "_continue", None) if meta else None
+        next_token = (getattr(meta, "_continue", None) or getattr(meta, "var_continue", None)) if meta else None
         if not next_token:
             break
         continue_token = next_token
@@ -261,6 +440,10 @@ class ClusterWatchCache:
         self._synced_kinds: Set[str] = set()
         self._retrying_kinds: Dict[str, str] = {}
         self._timed_out_kinds: Set[str] = set()
+        self._cluster_wide_denied: Set[str] = set()
+        self._hydrated_ns_at: Dict[str, float] = {}
+        self._hydrating_ns: Set[str] = set()
+        self._ns_hydrate_events: Dict[str, threading.Event] = {}
         self._last_sync_error: Optional[str] = None
         self._last_sync_at: Optional[str] = None
         self._threads: List[threading.Thread] = []
@@ -315,12 +498,18 @@ class ClusterWatchCache:
     def is_started(self) -> bool:
         return self._started
 
-    def wake_retry(self) -> None:
+    def wake_retry(self, namespace: Optional[str] = None) -> None:
         """Immediately wake any watch/metrics loops sleeping in timeout backoff."""
         with self._lock:
             self._last_sync_error = None
+            if namespace:
+                self._hydrated_ns_at.pop(namespace, None)
+            else:
+                self._hydrated_ns_at.clear()
         self._wake_event.set()
-        self._emit_change(None)
+        if namespace and self.needs_namespace_hydration(namespace):
+            self.ensure_namespace_hydrated(namespace, force=True)
+        self._emit_change(namespace)
 
     def _wait_backoff(self, seconds: float) -> None:
         end_wait = self._wake_event.wait(timeout=seconds)
@@ -561,6 +750,184 @@ class ClusterWatchCache:
             elif kind == "nodes":
                 self._recompute_node_capacity_locked()
 
+    def _merge_batch_locked(self, kind: str, namespaced: bool, items: List[Any]) -> Set[str]:
+        """Incrementally merge a fetched page without clearing items from other pages or namespaces."""
+        affected_ns: Set[str] = set()
+        store = self._get_store(kind)
+        if namespaced:
+            ns_index = self._by_ns[kind]
+            for obj in items:
+                meta = getattr(obj, "metadata", None)
+                name = getattr(meta, "name", None)
+                if not name:
+                    continue
+                ns = getattr(meta, "namespace", "default") or "default"
+                key = (ns, name)
+                store[key] = obj
+                bucket = ns_index.get(ns)
+                if bucket is None:
+                    bucket = {}
+                    ns_index[ns] = bucket
+                bucket[name] = obj
+                affected_ns.add(ns)
+                if kind == "pods":
+                    self._set_pod_indices_locked(key, obj)
+        else:
+            for obj in items:
+                meta = getattr(obj, "metadata", None)
+                name = getattr(meta, "name", None)
+                if not name:
+                    continue
+                store[name] = obj
+            if kind == "namespaces":
+                self._sorted_namespaces_cache = None
+            elif kind == "nodes":
+                self._recompute_node_capacity_locked()
+        return affected_ns
+
+    def _reconcile_namespace_locked(self, kind: str, namespace: str, items: List[Any]) -> None:
+        """Atomically replace cached objects for a single namespace (leaves other namespaces untouched)."""
+        store = self._get_store(kind)
+        ns_index = self._by_ns[kind]
+        prev_bucket = ns_index.get(namespace, {})
+        alive_names: Set[str] = set()
+        new_bucket: Dict[str, Any] = {}
+
+        for obj in items:
+            meta = getattr(obj, "metadata", None)
+            name = getattr(meta, "name", None)
+            if not name:
+                continue
+            ns = getattr(meta, "namespace", None) or namespace
+            key = (ns, name)
+            store[key] = obj
+            new_bucket[name] = obj
+            alive_names.add(name)
+            if kind == "pods":
+                self._set_pod_indices_locked(key, obj)
+
+        for stale_name in list(prev_bucket.keys()):
+            if stale_name not in alive_names:
+                stale_key = (namespace, stale_name)
+                store.pop(stale_key, None)
+                if kind == "pods":
+                    self._delete_pod_indices_locked(stale_key)
+
+        if new_bucket:
+            ns_index[namespace] = new_bucket
+        else:
+            ns_index.pop(namespace, None)
+
+    def needs_namespace_hydration(self, namespace: str) -> bool:
+        if not namespace:
+            return False
+        with self._lock:
+            return ("pods" in self._cluster_wide_denied) or ("pods" not in self._synced_kinds)
+
+    def ensure_namespace_hydrated(
+        self,
+        namespace: str,
+        force: bool = False,
+        wait_timeout: float = 0.0,
+    ) -> None:
+        """Fetch resources directly for one namespace when cluster-wide sync is slow or 403-denied."""
+        if not namespace:
+            return
+        with self._lock:
+            if not force and not self.needs_namespace_hydration(namespace):
+                return
+            now = time.monotonic()
+            if namespace in self._hydrating_ns:
+                event = self._ns_hydrate_events.get(namespace)
+                should_start = False
+            else:
+                last_at = self._hydrated_ns_at.get(namespace)
+                if not force and last_at is not None and (now - last_at) < 8.0:
+                    event = self._ns_hydrate_events.get(namespace)
+                    should_start = False
+                else:
+                    event = threading.Event()
+                    self._ns_hydrate_events[namespace] = event
+                    self._hydrating_ns.add(namespace)
+                    should_start = True
+
+        if should_start:
+            t = threading.Thread(
+                target=self._hydrate_namespace_worker,
+                args=(namespace, event),
+                daemon=True,
+                name=f"k8s-hydrate-{self.cluster_id}-{namespace}",
+            )
+            t.start()
+
+        if wait_timeout > 0 and event is not None and not event.is_set():
+            event.wait(timeout=wait_timeout)
+
+    def _hydrate_namespace_worker(self, namespace: str, done_event: threading.Event) -> None:
+        try:
+            api_client = self._api_client_factory()
+            core_v1 = client.CoreV1Api(api_client)
+            apps_v1 = client.AppsV1Api(api_client)
+            net_v1 = client.NetworkingV1Api(api_client)
+
+            # Fetch pods FIRST so pod counts and nodes populate immediately before secondary kinds.
+            ns_specs: List[Tuple[str, Callable[..., Any]]] = [
+                ("pods", lambda **kw: core_v1.list_namespaced_pod(namespace, **kw)),
+                ("services", lambda **kw: core_v1.list_namespaced_service(namespace, **kw)),
+                ("deployments", lambda **kw: apps_v1.list_namespaced_deployment(namespace, **kw)),
+                ("statefulsets", lambda **kw: apps_v1.list_namespaced_stateful_set(namespace, **kw)),
+                ("endpoints", lambda **kw: core_v1.list_namespaced_endpoints(namespace, **kw)),
+                ("ingresses", lambda **kw: net_v1.list_namespaced_ingress(namespace, **kw)),
+            ]
+
+            for kind, list_fn in ns_specs:
+                if self._stop_event.is_set():
+                    return
+
+                with self._lock:
+                    # Skip kinds already synced cluster-wide (unless cluster-wide RBAC denied them)
+                    if kind in self._synced_kinds and kind not in self._cluster_wide_denied:
+                        continue
+
+                def _on_ns_page(page_items: List[Any], _kind: str = kind) -> None:
+                    with self._lock:
+                        self._merge_batch_locked(_kind, True, page_items)
+                        self._last_sync_at = iso_now()
+                    if _kind == "pods":
+                        self._emit_change(namespace)
+
+                try:
+                    items, _rv = _list_all_paginated(
+                        list_fn,
+                        stop_event=self._stop_event,
+                        limit=DEFAULT_LIST_PAGE_LIMIT,
+                        request_timeout=(10, 20),
+                        max_pages=20,
+                        max_page_retries=2,
+                        on_page=_on_ns_page,
+                    )
+                    if self._stop_event.is_set():
+                        return
+                    with self._lock:
+                        if kind not in self._synced_kinds or kind in self._cluster_wide_denied:
+                            self._reconcile_namespace_locked(kind, namespace, items)
+                            self._last_sync_at = iso_now()
+                    if kind == "pods":
+                        self._emit_change(namespace)
+                        # Unblock wait_timeout callers as soon as pods are ready
+                        done_event.set()
+                    else:
+                        self._emit_change(f"__quiet__:{namespace}")
+                except ApiException as err:
+                    print(f"[k8s-watch] {self.cluster_id}/ns={namespace}/{kind}: API error ({err.status}): {err.reason}")
+                except Exception as err:
+                    print(f"[k8s-watch] {self.cluster_id}/ns={namespace}/{kind}: {format_sync_error(err)}")
+        finally:
+            done_event.set()
+            with self._lock:
+                self._hydrating_ns.discard(namespace)
+                self._hydrated_ns_at[namespace] = time.monotonic()
+
     def _fetch_version_once(self) -> None:
         backoff = 2.0
         for _ in range(4):
@@ -591,16 +958,25 @@ class ClusterWatchCache:
     def _record_kind_error(self, kind: str, err: BaseException) -> None:
         reason = format_sync_error(err)
         timed_out = is_timeout_error(err)
+        should_log = False
         with self._lock:
+            if self._retrying_kinds.get(kind) != reason:
+                should_log = True
             self._retrying_kinds[kind] = reason
             if timed_out:
                 self._timed_out_kinds.add(kind)
             self._last_sync_error = reason
+        if should_log:
+            print(f"[k8s-watch] {self.cluster_id}/{kind}: {reason} ({err})")
         self._emit_change(None if kind in SUMMARY_IMPACT_KINDS else "__quiet__:")
 
     def _build_sync_status_locked(self) -> Dict[str, Any]:
         total_kinds = 2 + len(NAMESPACED_KINDS)
         core_synced = sum(1 for k in CORE_REQUIRED_KINDS if k in self._synced_kinds)
+        pods_denied = "pods" in self._cluster_wide_denied
+        last_error = self._last_sync_error
+        if not last_error and pods_denied:
+            last_error = "Cluster-wide pods list denied (403) — showing active namespace only"
         return {
             "syncedCore": core_synced,
             "totalCore": len(CORE_REQUIRED_KINDS),
@@ -609,7 +985,9 @@ class ClusterWatchCache:
             "slow": bool(self._timed_out_kinds or self._retrying_kinds),
             "retryingKinds": sorted(self._retrying_kinds.keys()),
             "timedOutKinds": sorted(self._timed_out_kinds),
-            "lastError": self._last_sync_error,
+            "namespacedFallback": pods_denied,
+            "clusterWideDeniedKinds": sorted(self._cluster_wide_denied),
+            "lastError": last_error,
             "lastSyncedAt": self._last_sync_at,
         }
 
@@ -632,6 +1010,15 @@ class ClusterWatchCache:
             api_client = self._api_client_factory()
             list_fn = fn_builder(api_client)
             rv: Optional[str] = None
+            saw_partial = False
+
+            def _on_page(page_items: List[Any]) -> None:
+                nonlocal saw_partial
+                saw_partial = True
+                with self._lock:
+                    self._merge_batch_locked(kind, namespaced, page_items)
+                    self._last_sync_at = iso_now()
+                self._emit_change(None if kind in SUMMARY_IMPACT_KINDS else "__quiet__:")
 
             try:
                 items, rv = _list_all_paginated(
@@ -641,11 +1028,13 @@ class ClusterWatchCache:
                     request_timeout=page_timeout,
                     max_page_retries=3,
                     on_retry=_on_page_retry,
+                    on_page=_on_page,
                 )
                 if self._stop_event.is_set():
                     return
 
                 with self._lock:
+                    self._cluster_wide_denied.discard(kind)
                     self._replace_store_locked(kind, namespaced, items)
 
                 self._mark_synced(kind)
@@ -656,15 +1045,35 @@ class ClusterWatchCache:
                 backoff = 1.5
             except ApiException as err:
                 if err.status in (403, 404):
+                    if err.status == 403:
+                        with self._lock:
+                            first_deny = kind not in self._cluster_wide_denied
+                            self._cluster_wide_denied.add(kind)
+                        if first_deny:
+                            print(
+                                f"[k8s-watch] {self.cluster_id}/{kind}: cluster-wide list denied (403); "
+                                "using active namespace hydration fallback."
+                            )
+                    elif err.status == 404:
+                        print(f"[k8s-watch] {self.cluster_id}/{kind}: endpoint not found (404).")
                     self._mark_synced(kind)
+                    self._emit_change(None if kind in SUMMARY_IMPACT_KINDS else "__quiet__:")
                     self._wait_backoff(60.0)
                     continue
+                if saw_partial:
+                    print(
+                        f"[k8s-watch] {self.cluster_id}/{kind}: keeping partial pages after mid-list error ({err.status})."
+                    )
                 self._record_kind_error(kind, err)
                 jitter = random.uniform(0.1, 0.7)
                 self._wait_backoff(backoff + jitter)
                 backoff = min(30.0, backoff * 1.6)
                 continue
             except Exception as err:
+                if saw_partial:
+                    print(
+                        f"[k8s-watch] {self.cluster_id}/{kind}: keeping partial pages after mid-list error ({format_sync_error(err)})."
+                    )
                 self._record_kind_error(kind, err)
                 jitter = random.uniform(0.1, 0.7)
                 self._wait_backoff(backoff + jitter)
@@ -1622,9 +2031,16 @@ class ClusterWatchCache:
                 if pod_ns not in namespace_pod_counts:
                     namespace_pod_counts[pod_ns] = len(bucket)
 
-            # Resolve the single target namespace to hydrate fully (avoid shipping 500 empty dicts)
+            # Resolve the single target namespace to hydrate fully (avoid shipping 500 empty dicts).
+            # Always honor namespace_filter while cluster-wide namespaces/pods are still syncing or 403-denied.
             selected_ns: Optional[str] = None
-            if namespace_filter and (namespace_filter in self.namespaces or namespace_filter in pods_by_ns):
+            if namespace_filter and (
+                namespace_filter in self.namespaces
+                or namespace_filter in pods_by_ns
+                or not all_ns
+                or not self.is_core_synced()
+                or "pods" in self._cluster_wide_denied
+            ):
                 selected_ns = namespace_filter
             elif all_ns:
                 non_sys_active = next(

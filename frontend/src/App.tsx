@@ -653,8 +653,12 @@ export default function App() {
     async (clusterId: string) => {
       setRetryingCluster(true);
       try {
+        const nsQuery =
+          clusterId === activeClusterIdRef.current && activeNamespaceRef.current
+            ? `?namespace=${encodeURIComponent(activeNamespaceRef.current)}`
+            : '';
         const res = await fetchWithTimeout(
-          `/api/clusters/${encodeURIComponent(clusterId)}/retry`,
+          `/api/clusters/${encodeURIComponent(clusterId)}/retry${nsQuery}`,
           { method: 'POST' },
           20000
         );
