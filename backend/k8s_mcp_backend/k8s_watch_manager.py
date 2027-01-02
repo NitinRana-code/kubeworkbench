@@ -565,10 +565,11 @@ class ClusterWatchCache:
                 ("resource_quotas", True, lambda ac: client.CoreV1Api(ac).list_resource_quota_for_all_namespaces),
             ]
 
-            for kind, namespaced, fn_builder in specs:
+            for idx, (kind, namespaced, fn_builder) in enumerate(specs):
+                is_core = kind in CORE_REQUIRED_KINDS
                 t = threading.Thread(
                     target=self._watch_resource_loop,
-                    args=(kind, namespaced, fn_builder),
+                    args=(kind, namespaced, fn_builder, is_core, 0.0 if is_core else (idx - len(CORE_REQUIRED_KINDS)) * 0.25),
                     daemon=True,
                     name=f"k8s-watch-{self.cluster_id}-{kind}",
                 )
@@ -972,7 +973,8 @@ class ClusterWatchCache:
 
     def _build_sync_status_locked(self) -> Dict[str, Any]:
         total_kinds = 2 + len(NAMESPACED_KINDS)
-        core_synced = sum(1 for k in CORE_REQUIRED_KINDS if k in self._synced_kinds)
+        pending_core = sorted(k for k in CORE_REQUIRED_KINDS if k not in self._synced_kinds)
+        core_synced = len(CORE_REQUIRED_KINDS) - len(pending_core)
         pods_denied = "pods" in self._cluster_wide_denied
         last_error = self._last_sync_error
         if not last_error and pods_denied:
@@ -980,6 +982,7 @@ class ClusterWatchCache:
         return {
             "syncedCore": core_synced,
             "totalCore": len(CORE_REQUIRED_KINDS),
+            "pendingCoreKinds": pending_core,
             "syncedKinds": len(self._synced_kinds),
             "totalKinds": total_kinds,
             "slow": bool(self._timed_out_kinds or self._retrying_kinds),
@@ -996,11 +999,25 @@ class ClusterWatchCache:
         kind: str,
         namespaced: bool,
         fn_builder: Callable[[client.ApiClient], Callable[..., Any]],
+        is_core: bool = True,
+        secondary_delay: float = 0.0,
     ) -> None:
+        # Gate heavy non-core kinds (configmaps, secrets, etc.) until core kinds sync or 15s elapses,
+        # preventing AKS/EKS API server throttling from stalling core cluster readiness.
+        if not is_core and not self._stop_event.is_set():
+            self._core_synced_event.wait(timeout=15.0)
+            if self._stop_event.is_set():
+                return
+            if secondary_delay > 0:
+                self._stop_event.wait(timeout=secondary_delay)
+                if self._stop_event.is_set():
+                    return
+
         backoff = 1.5
-        # Heavy cluster-wide kinds get longer read timeouts with adaptive page shrinking
+        logged_initial_sync = False
+        # Heavy cluster-wide and core kinds get longer read timeouts with adaptive page shrinking
         page_timeout: Tuple[int, int] = (
-            (10, 60) if kind in ("pods", "configmaps", "secrets", "endpoints") else (10, 40)
+            (10, 60) if (is_core or kind in ("configmaps", "secrets", "endpoints")) else (10, 40)
         )
 
         def _on_page_retry(_attempt: int, _limit: int, err: BaseException) -> None:
@@ -1011,6 +1028,7 @@ class ClusterWatchCache:
             list_fn = fn_builder(api_client)
             rv: Optional[str] = None
             saw_partial = False
+            sync_started = time.monotonic()
 
             def _on_page(page_items: List[Any]) -> None:
                 nonlocal saw_partial
@@ -1038,7 +1056,13 @@ class ClusterWatchCache:
                     self._replace_store_locked(kind, namespaced, items)
 
                 self._mark_synced(kind)
-                if kind in SUMMARY_IMPACT_KINDS:
+                if not logged_initial_sync and is_core:
+                    logged_initial_sync = True
+                    print(
+                        f"[k8s-watch] {self.cluster_id}/{kind}: synced {len(items)} items "
+                        f"in {time.monotonic() - sync_started:.1f}s"
+                    )
+                if is_core or kind in SUMMARY_IMPACT_KINDS:
                     self._emit_change(None)
                 else:
                     self._emit_change("__quiet__:")
@@ -1057,7 +1081,7 @@ class ClusterWatchCache:
                     elif err.status == 404:
                         print(f"[k8s-watch] {self.cluster_id}/{kind}: endpoint not found (404).")
                     self._mark_synced(kind)
-                    self._emit_change(None if kind in SUMMARY_IMPACT_KINDS else "__quiet__:")
+                    self._emit_change(None if (is_core or kind in SUMMARY_IMPACT_KINDS) else "__quiet__:")
                     self._wait_backoff(60.0)
                     continue
                 if saw_partial:

@@ -61,6 +61,8 @@ class LiveKubernetesClientProvider:
         self.metrics_history: Dict[str, List[Dict[str, Any]]] = {}
         self._watch_lock = threading.RLock()
         self._watch_caches: Dict[str, ClusterWatchCache] = {}
+        self._config_cache: Dict[str, Tuple[client.Configuration, float]] = {}
+        self._config_locks: Dict[str, threading.Lock] = {}
         self._active_cluster_id: Optional[str] = None
         self._change_listener: Optional[Callable[[str, Optional[str]], None]] = None
         self.available: bool = self._discover_contexts()
@@ -162,6 +164,8 @@ class LiveKubernetesClientProvider:
     def retry_cluster_sync(self, cluster_id: str, namespace: Optional[str] = None) -> None:
         if cluster_id not in self.contexts:
             return
+        with self._watch_lock:
+            self._config_cache.pop(cluster_id, None)
         cache = self._get_or_create_watch_cache(cluster_id, start=True)
         cache.wake_retry(namespace=namespace)
 
@@ -193,6 +197,8 @@ class LiveKubernetesClientProvider:
 
     def reload(self) -> bool:
         self.stop_watchers()
+        with self._watch_lock:
+            self._config_cache.clear()
         self._active_cluster_id = None
         self.available = self._discover_contexts()
         if self.available:
@@ -206,7 +212,28 @@ class LiveKubernetesClientProvider:
         if self.incluster or ctx_name == "__incluster__":
             config.load_incluster_config()
             return client.ApiClient()
-        return config.new_client_from_config(config_file=self.kubeconfig_path, context=ctx_name)
+
+        with self._watch_lock:
+            cfg_lock = self._config_locks.setdefault(cluster_id, threading.Lock())
+
+        now = time.monotonic()
+        with self._watch_lock:
+            cached = self._config_cache.get(cluster_id)
+        if cached and (now - cached[1]) < 300.0:
+            return client.ApiClient(cached[0])
+
+        with cfg_lock:
+            with self._watch_lock:
+                cached = self._config_cache.get(cluster_id)
+            if cached and (time.monotonic() - cached[1]) < 300.0:
+                return client.ApiClient(cached[0])
+            # Build once per cluster (avoids 18x parallel kubeconfig parses & AKS kubelogin execs)
+            temp_client = config.new_client_from_config(config_file=self.kubeconfig_path, context=ctx_name)
+            cfg = temp_client.configuration
+            cfg.connection_pool_maxsize = 24
+            with self._watch_lock:
+                self._config_cache[cluster_id] = (cfg, time.monotonic())
+            return temp_client
 
     def _build_lazy_summary(self, cluster_id: str) -> Dict[str, Any]:
         ctx_name = self.contexts[cluster_id]

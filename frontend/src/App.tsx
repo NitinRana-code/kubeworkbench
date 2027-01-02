@@ -1003,8 +1003,12 @@ export default function App() {
           const showNotice = isSlow || Boolean(lastError) || (isSyncing && nsPods.length === 0);
           if (!showNotice) return null;
 
+          const pendingList =
+            syncStatus?.pendingCoreKinds && syncStatus.pendingCoreKinds.length > 0
+              ? ` · waiting on ${syncStatus.pendingCoreKinds.join(', ')}`
+              : '';
           const progressLabel = syncStatus
-            ? ` (${syncStatus.syncedCore}/${syncStatus.totalCore} core)`
+            ? ` (${syncStatus.syncedCore}/${syncStatus.totalCore} core${pendingList})`
             : '';
 
           return (

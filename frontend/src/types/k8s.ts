@@ -177,11 +177,14 @@ export interface K8sNamespaceSnapshot {
 export interface K8sSyncStatus {
   syncedCore: number;
   totalCore: number;
+  pendingCoreKinds?: string[];
   syncedKinds: number;
   totalKinds: number;
   slow: boolean;
   retryingKinds: string[];
   timedOutKinds: string[];
+  namespacedFallback?: boolean;
+  clusterWideDeniedKinds?: string[];
   lastError: string | null;
   lastSyncedAt: string | null;
 }
