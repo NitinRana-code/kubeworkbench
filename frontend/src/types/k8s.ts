@@ -180,6 +180,8 @@ export interface K8sSyncStatus {
   pendingCoreKinds?: string[];
   syncedKinds: number;
   totalKinds: number;
+  pendingKinds?: string[];
+  allSynced?: boolean;
   slow: boolean;
   retryingKinds: string[];
   timedOutKinds: string[];

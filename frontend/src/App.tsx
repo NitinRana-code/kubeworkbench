@@ -991,7 +991,7 @@ export default function App() {
           onAskMcp={handleAskMcpFromWorkspace}
         />
 
-        {/* Conditional Slow-Cluster / Sync-Retry Notice */}
+        {/* Conditional Loading / Slow-Cluster / Sync-Retry Notice */}
         {(() => {
           const summary = clusters.find((c) => c.id === activeClusterId);
           const matchingState = clusterState?.id === activeClusterId ? clusterState : null;
@@ -999,17 +999,28 @@ export default function App() {
           const isSlow = Boolean(matchingState?.slow || summary?.slow || syncStatus?.slow);
           const lastError = matchingState?.lastError ?? summary?.lastError ?? syncStatus?.lastError;
           const isSyncing = Boolean(matchingState?.syncing || summary?.syncing);
-          const nsPods = matchingState?.namespaces[activeNamespace]?.pods ?? [];
-          const showNotice = isSlow || Boolean(lastError) || (isSyncing && nsPods.length === 0);
+          const allSynced = syncStatus
+            ? Boolean(syncStatus.allSynced ?? syncStatus.syncedKinds >= syncStatus.totalKinds)
+            : !isSyncing;
+          const isFullyLoading = Boolean(syncStatus ? !allSynced : isSyncing);
+          const showNotice = isSlow || Boolean(lastError) || isFullyLoading;
           if (!showNotice) return null;
 
-          const pendingList =
-            syncStatus?.pendingCoreKinds && syncStatus.pendingCoreKinds.length > 0
-              ? ` · waiting on ${syncStatus.pendingCoreKinds.join(', ')}`
-              : '';
-          const progressLabel = syncStatus
-            ? ` (${syncStatus.syncedCore}/${syncStatus.totalCore} core${pendingList})`
+          const pendingCore = syncStatus?.pendingCoreKinds ?? [];
+          const pendingAll = syncStatus?.pendingKinds ?? [];
+          const pendingLabelList = pendingCore.length > 0 ? pendingCore : pendingAll;
+          const shownPending = pendingLabelList.slice(0, 4).join(', ');
+          const extraPendingCount = Math.max(0, pendingLabelList.length - 4);
+          const waitingSuffix = shownPending
+            ? ` · waiting on ${shownPending}${extraPendingCount > 0 ? ` +${extraPendingCount}` : ''}`
             : '';
+          const progressLabel = syncStatus
+            ? pendingCore.length > 0
+              ? ` (${syncStatus.syncedCore}/${syncStatus.totalCore} core · ${syncStatus.syncedKinds}/${syncStatus.totalKinds} total${waitingSuffix})`
+              : ` (${syncStatus.syncedKinds}/${syncStatus.totalKinds} synced${waitingSuffix})`
+            : '';
+
+          const showRetryButton = isSlow || Boolean(lastError);
 
           return (
             <div
@@ -1029,18 +1040,30 @@ export default function App() {
                 <span className="truncate">
                   {lastError
                     ? `${activeClusterId}: ${lastError}${progressLabel}`
-                    : `Syncing ${activeClusterId}${progressLabel} — resources appear automatically as pages arrive.`}
+                    : `Loading ${activeClusterId}${progressLabel} — resources appear automatically as they arrive.`}
                 </span>
               </div>
-              <button
-                type="button"
-                disabled={retryingCluster}
-                onClick={() => handleRetryCluster(activeClusterId)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-current/25 bg-white/70 dark:bg-[#0F1624]/70 hover:bg-white dark:hover:bg-[#0F1624] font-medium transition-colors cursor-pointer disabled:opacity-60"
-              >
-                <RotateCcw className={`w-3 h-3 ${retryingCluster ? 'animate-spin' : ''}`} aria-hidden="true" />
-                {retryingCluster ? 'Retrying...' : 'Retry now'}
-              </button>
+              {showRetryButton ? (
+                <button
+                  type="button"
+                  disabled={retryingCluster}
+                  onClick={() => handleRetryCluster(activeClusterId)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-current/25 bg-white/70 dark:bg-[#0F1624]/70 hover:bg-white dark:hover:bg-[#0F1624] font-medium transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <RotateCcw className={`w-3 h-3 ${retryingCluster ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  {retryingCluster ? 'Retrying...' : 'Retry now'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  aria-busy="true"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-current/25 bg-white/60 dark:bg-[#0F1624]/60 font-medium opacity-85 cursor-wait whitespace-nowrap shrink-0"
+                >
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  Loading...
+                </button>
+              )}
             </div>
           );
         })()}

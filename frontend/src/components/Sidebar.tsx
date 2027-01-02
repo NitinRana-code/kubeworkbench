@@ -180,7 +180,7 @@ export function Sidebar({
       clusters.map((c) => ({
         value: c.id,
         label: c.name,
-        sublabel: `${c.provider} · ${c.region}`,
+        sublabel: c.provider,
         badge:
           c.watcherState === 'idle'
             ? 'lazy'
@@ -192,22 +192,12 @@ export function Sidebar({
   );
 
   const namespaceOptions = useMemo<SearchableSelectOption[]>(() => {
-    const sorted = [...namespaces].sort((a, b) => {
-      const aActive = (podCounts[a] ?? 0) > 0 ? 0 : 1;
-      const bActive = (podCounts[b] ?? 0) > 0 ? 0 : 1;
-      if (aActive !== bActive) return aActive - bActive;
-      return a.localeCompare(b);
-    });
-    return sorted.map((ns) => {
-      const count = podCounts[ns] ?? 0;
-      return {
-        value: ns,
-        label: ns,
-        badge: `${count} pods`,
-        empty: count === 0,
-      };
-    });
-  }, [namespaces, podCounts]);
+    const sorted = [...namespaces].sort((a, b) => a.localeCompare(b));
+    return sorted.map((ns) => ({
+      value: ns,
+      label: ns,
+    }));
+  }, [namespaces]);
 
   const activeNsPodCount = podCounts[activeNamespace] ?? 0;
   const totalNsCount =
@@ -321,12 +311,11 @@ export function Sidebar({
             id="sidebar-namespace-select"
             ariaLabel="Select Namespace"
             value={activeNamespace}
-            displayLabel={`${activeNamespace} (${activeNsPodCount} pods)`}
+            displayLabel={activeNamespace}
             options={namespaceOptions}
             placeholder={`Filter ${totalNsCount} namespaces...`}
             accent="indigo"
             initialLimit={60}
-            allowHideEmpty
             onChange={onSelectNamespace}
             footerActionLabel={onOpenContextModal ? 'Open context switcher (⌘K)...' : undefined}
             onFooterAction={onOpenContextModal}
@@ -470,7 +459,7 @@ export function Sidebar({
             <div className="flex items-center justify-between gap-2">
               <span className="text-slate-500 dark:text-slate-400">Provider</span>
               <span className={`font-mono font-semibold ${providerColor}`}>
-                {activeCluster.provider} · {activeCluster.region}
+                {activeCluster.provider}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">

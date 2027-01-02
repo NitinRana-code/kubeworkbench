@@ -823,7 +823,10 @@ class ClusterWatchCache:
         if not namespace:
             return False
         with self._lock:
-            return ("pods" in self._cluster_wide_denied) or ("pods" not in self._synced_kinds)
+            for kind in ("pods", "secrets", "configmaps", "pvcs", "serviceaccounts"):
+                if kind in self._cluster_wide_denied or kind not in self._synced_kinds:
+                    return True
+            return False
 
     def ensure_namespace_hydrated(
         self,
@@ -879,6 +882,10 @@ class ClusterWatchCache:
                 ("statefulsets", lambda **kw: apps_v1.list_namespaced_stateful_set(namespace, **kw)),
                 ("endpoints", lambda **kw: core_v1.list_namespaced_endpoints(namespace, **kw)),
                 ("ingresses", lambda **kw: net_v1.list_namespaced_ingress(namespace, **kw)),
+                ("secrets", lambda **kw: core_v1.list_namespaced_secret(namespace, **kw)),
+                ("configmaps", lambda **kw: core_v1.list_namespaced_config_map(namespace, **kw)),
+                ("pvcs", lambda **kw: core_v1.list_namespaced_persistent_volume_claim(namespace, **kw)),
+                ("serviceaccounts", lambda **kw: core_v1.list_namespaced_service_account(namespace, **kw)),
             ]
 
             for kind, list_fn in ns_specs:
@@ -972,9 +979,12 @@ class ClusterWatchCache:
         self._emit_change(None if kind in SUMMARY_IMPACT_KINDS else "__quiet__:")
 
     def _build_sync_status_locked(self) -> Dict[str, Any]:
-        total_kinds = 2 + len(NAMESPACED_KINDS)
+        all_kind_names = ("namespaces", "nodes") + NAMESPACED_KINDS
+        total_kinds = len(all_kind_names)
         pending_core = sorted(k for k in CORE_REQUIRED_KINDS if k not in self._synced_kinds)
+        pending_all = sorted(k for k in all_kind_names if k not in self._synced_kinds)
         core_synced = len(CORE_REQUIRED_KINDS) - len(pending_core)
+        all_synced = len(pending_all) == 0
         pods_denied = "pods" in self._cluster_wide_denied
         last_error = self._last_sync_error
         if not last_error and pods_denied:
@@ -985,6 +995,8 @@ class ClusterWatchCache:
             "pendingCoreKinds": pending_core,
             "syncedKinds": len(self._synced_kinds),
             "totalKinds": total_kinds,
+            "pendingKinds": pending_all,
+            "allSynced": all_synced,
             "slow": bool(self._timed_out_kinds or self._retrying_kinds),
             "retryingKinds": sorted(self._retrying_kinds.keys()),
             "timedOutKinds": sorted(self._timed_out_kinds),
@@ -1056,16 +1068,14 @@ class ClusterWatchCache:
                     self._replace_store_locked(kind, namespaced, items)
 
                 self._mark_synced(kind)
-                if not logged_initial_sync and is_core:
+                if not logged_initial_sync:
                     logged_initial_sync = True
                     print(
                         f"[k8s-watch] {self.cluster_id}/{kind}: synced {len(items)} items "
                         f"in {time.monotonic() - sync_started:.1f}s"
                     )
-                if is_core or kind in SUMMARY_IMPACT_KINDS:
-                    self._emit_change(None)
-                else:
-                    self._emit_change("__quiet__:")
+                # Always emit a summary update when any kind finishes initial sync so syncedKinds/totalKinds stays live
+                self._emit_change(None)
                 backoff = 1.5
             except ApiException as err:
                 if err.status in (403, 404):
@@ -1081,7 +1091,7 @@ class ClusterWatchCache:
                     elif err.status == 404:
                         print(f"[k8s-watch] {self.cluster_id}/{kind}: endpoint not found (404).")
                     self._mark_synced(kind)
-                    self._emit_change(None if (is_core or kind in SUMMARY_IMPACT_KINDS) else "__quiet__:")
+                    self._emit_change(None)
                     self._wait_backoff(60.0)
                     continue
                 if saw_partial:
@@ -1856,7 +1866,8 @@ class ClusterWatchCache:
                     }
                 )
             for sec_name, sec in ns_secrets.items():
-                if sec.type == "kubernetes.io/service-account-token":
+                sec_type = getattr(sec, "type", None) or "Opaque"
+                if sec_type == "kubernetes.io/service-account-token":
                     continue
                 configs.append(
                     {
@@ -1864,7 +1875,7 @@ class ClusterWatchCache:
                         "name": sec_name,
                         "kind": "Secret",
                         "namespace": namespace,
-                        "summary": sec.type or "Opaque",
+                        "summary": sec_type,
                         "status": "Healthy",
                     }
                 )

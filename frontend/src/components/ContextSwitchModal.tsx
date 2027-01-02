@@ -54,7 +54,6 @@ export function ContextSwitchModal({
           Boolean(q) &&
           (cluster.name.toLowerCase().includes(q) ||
             cluster.provider.toLowerCase().includes(q) ||
-            cluster.region.toLowerCase().includes(q) ||
             cluster.contextName.toLowerCase().includes(q));
 
         const matchingNs = cluster.namespaces.filter((ns) => {
@@ -156,7 +155,7 @@ export function ContextSwitchModal({
                   setQuery(e.target.value);
                   setVisibleLimits({});
                 }}
-                placeholder="Filter clusters, providers, regions, or namespaces..."
+                placeholder="Filter clusters, providers, or namespaces..."
                 className="w-full bg-slate-50 dark:bg-[#0A0F1A] border border-slate-300 dark:border-slate-700 rounded-lg pl-9 pr-8 py-2 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
               />
               {query && (
@@ -257,7 +256,7 @@ export function ContextSwitchModal({
                         {cluster.name}
                       </span>
                       <span className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                        {cluster.provider} · {cluster.region}
+                        {cluster.provider}
                       </span>
                     </button>
 
