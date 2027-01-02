@@ -18,6 +18,7 @@ import {
   loadTelemetryPreferences,
   saveTelemetryPreferences,
 } from '../utils/preferences';
+import { SearchableSelect } from './SearchableSelect';
 
 interface PodTelemetryWindowProps {
   pods: K8sPod[];
@@ -236,23 +237,45 @@ export function PodTelemetryWindow({
               Pod Logs & Metrics
             </h2>
 
-            <div className="relative">
-              <select
-                aria-label="Select Pod"
-                value={selectedPod.id}
-                onChange={(e) => onSelectPod(e.target.value)}
-                className="appearance-none bg-white dark:bg-[#0A0F1A] border border-slate-300 dark:border-slate-700 rounded-md pl-2.5 pr-7 py-1 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-600 cursor-pointer max-w-[240px]"
-              >
-                {pods.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.status})
-                  </option>
-                ))}
-              </select>
-              <ChevronDown
-                className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 pointer-events-none absolute right-2 top-1/2 -translate-y-1/2"
-                aria-hidden="true"
-              />
+            <div className="min-w-[160px] max-w-[240px]">
+              {pods.length > 10 ? (
+                <SearchableSelect
+                  ariaLabel="Select Pod"
+                  value={selectedPod.id}
+                  displayLabel={`${selectedPod.name} (${selectedPod.status})`}
+                  options={pods.map((p) => ({
+                    value: p.id,
+                    label: p.name,
+                    badge: p.status,
+                    sublabel: p.nodeName && p.nodeName !== 'unscheduled' ? p.nodeName.split('.')[0] : undefined,
+                  }))}
+                  placeholder={`Filter ${pods.length} pods...`}
+                  accent="emerald"
+                  compact
+                  initialLimit={50}
+                  dropdownWidthClass="w-72"
+                  onChange={onSelectPod}
+                />
+              ) : (
+                <div className="relative">
+                  <select
+                    aria-label="Select Pod"
+                    value={selectedPod.id}
+                    onChange={(e) => onSelectPod(e.target.value)}
+                    className="appearance-none bg-white dark:bg-[#0A0F1A] border border-slate-300 dark:border-slate-700 rounded-md pl-2.5 pr-7 py-1 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-600 cursor-pointer max-w-[240px]"
+                  >
+                    {pods.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.status})
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 pointer-events-none absolute right-2 top-1/2 -translate-y-1/2"
+                    aria-hidden="true"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="hidden xl:flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">

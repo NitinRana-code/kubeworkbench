@@ -23,7 +23,11 @@ from k8s_mcp_backend.k8s_utils import (
     parse_memory_mib,
     sanitize_cluster_id,
 )
-from k8s_mcp_backend.k8s_watch_manager import ClusterWatchCache
+from k8s_mcp_backend.k8s_watch_manager import (
+    ClusterWatchCache,
+    is_timeout_error,
+    is_transient_k8s_error,
+)
 
 
 def parse_k8s_log_line(line: str, container_name: str, seq: int = 0) -> Optional[Dict[str, Any]]:
@@ -57,6 +61,7 @@ class LiveKubernetesClientProvider:
         self.metrics_history: Dict[str, List[Dict[str, Any]]] = {}
         self._watch_lock = threading.RLock()
         self._watch_caches: Dict[str, ClusterWatchCache] = {}
+        self._active_cluster_id: Optional[str] = None
         self._change_listener: Optional[Callable[[str, Optional[str]], None]] = None
         self.available: bool = self._discover_contexts()
 
@@ -122,7 +127,7 @@ class LiveKubernetesClientProvider:
             for cache in self._watch_caches.values():
                 cache.set_change_listener(cb)
 
-    def _get_or_create_watch_cache(self, cluster_id: str) -> ClusterWatchCache:
+    def _get_or_create_watch_cache(self, cluster_id: str, start: bool = True) -> ClusterWatchCache:
         if cluster_id not in self.contexts:
             raise KeyError(f'Cluster "{cluster_id}" not found in kubeconfig.')
         with self._watch_lock:
@@ -136,16 +141,44 @@ class LiveKubernetesClientProvider:
                     api_client_factory=lambda cid=cluster_id: self._get_api_client(cid),
                     on_change=self._change_listener,
                 )
+                cache.set_active_cluster(cluster_id == self._active_cluster_id)
                 self._watch_caches[cluster_id] = cache
-            cache.start()
+            if start:
+                cache.start()
             return cache
+
+    def set_active_cluster(self, cluster_id: str) -> None:
+        if cluster_id not in self.contexts:
+            return
+        with self._watch_lock:
+            self._active_cluster_id = cluster_id
+            for cid, cache in self._watch_caches.items():
+                cache.set_active_cluster(cid == cluster_id)
+        try:
+            self._get_or_create_watch_cache(cluster_id, start=True)
+        except Exception as err:
+            print(f"[k8s-client] Failed activating watch cache for {cluster_id}: {err}")
+
+    def retry_cluster_sync(self, cluster_id: str) -> None:
+        if cluster_id not in self.contexts:
+            return
+        cache = self._get_or_create_watch_cache(cluster_id, start=True)
+        cache.wake_retry()
 
     def start_watchers(self) -> None:
         if not self.available:
             return
-        for cid in list(self.contexts.keys()):
+        cids = list(self.contexts.keys())
+        if not cids:
+            return
+        eager_all = os.environ.get("K8S_EAGER_ALL_CLUSTERS", "").lower() in ("1", "true", "yes")
+        target_cids = cids if eager_all else [self._active_cluster_id if self._active_cluster_id in self.contexts else cids[0]]
+        if not self._active_cluster_id or self._active_cluster_id not in self.contexts:
+            self._active_cluster_id = target_cids[0]
+        for cid in target_cids:
             try:
-                self._get_or_create_watch_cache(cid)
+                cache = self._get_or_create_watch_cache(cid, start=True)
+                cache.set_active_cluster(cid == self._active_cluster_id)
             except Exception as err:
                 print(f"[k8s-client] Failed starting watch cache for {cid}: {err}")
 
@@ -160,6 +193,7 @@ class LiveKubernetesClientProvider:
 
     def reload(self) -> bool:
         self.stop_watchers()
+        self._active_cluster_id = None
         self.available = self._discover_contexts()
         if self.available:
             self.start_watchers()
@@ -174,21 +208,83 @@ class LiveKubernetesClientProvider:
             return client.ApiClient()
         return config.new_client_from_config(config_file=self.kubeconfig_path, context=ctx_name)
 
+    def _build_lazy_summary(self, cluster_id: str) -> Dict[str, Any]:
+        ctx_name = self.contexts[cluster_id]
+        server_hint = self.context_servers.get(cluster_id, "")
+        provider, region = infer_provider(ctx_name, server_hint)
+        return {
+            "id": cluster_id,
+            "name": cluster_id,
+            "contextName": ctx_name if ctx_name != "__incluster__" else "in-cluster",
+            "provider": provider,
+            "region": region,
+            "k8sVersion": "pending",
+            "status": "Healthy",
+            "namespaces": [],
+            "namespaceCount": 0,
+            "namespacePodCounts": {},
+            "nodeCount": 0,
+            "podCount": 0,
+            "watcherState": "idle",
+            "syncing": False,
+        }
+
     def get_cluster_summaries(self) -> List[Dict[str, Any]]:
         cids = list(self.contexts.keys())
         if not cids:
             return []
-        caches = [self._get_or_create_watch_cache(cid) for cid in cids]
-        pending = [c for c in caches if not c.is_core_synced()]
+
+        # Ensure at least the primary/active cluster is started lazily
+        with self._watch_lock:
+            has_started = any(c.is_started for c in self._watch_caches.values())
+        if not has_started:
+            self.start_watchers()
+
+        started_caches: List[ClusterWatchCache] = []
+        with self._watch_lock:
+            for cid in cids:
+                cache = self._watch_caches.get(cid)
+                if cache and cache.is_started:
+                    started_caches.append(cache)
+
+        pending = [c for c in started_caches if not c.is_core_synced()]
         if pending:
             with ThreadPoolExecutor(max_workers=len(pending)) as pool:
-                futures = [pool.submit(c.wait_initial_sync, 6.0) for c in pending]
+                futures = [pool.submit(c.wait_initial_sync, 2.5) for c in pending]
                 for f in futures:
                     try:
                         f.result()
                     except Exception:
                         pass
-        return [c.get_summary() for c in caches]
+
+        summaries: List[Dict[str, Any]] = []
+        for cid in cids:
+            with self._watch_lock:
+                cache = self._watch_caches.get(cid)
+            if cache and cache.is_started:
+                summaries.append(cache.get_summary())
+            else:
+                summaries.append(self._build_lazy_summary(cid))
+        return summaries
+
+    def get_cluster_namespaces(
+        self,
+        cluster_id: str,
+        query: str = "",
+        offset: int = 0,
+        limit: int = 100,
+        hide_empty: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        if cluster_id not in self.contexts:
+            return None
+        cache = self._get_or_create_watch_cache(cluster_id, start=True)
+        cache.wait_initial_sync(timeout=2.5)
+        return cache.get_namespaces_page(
+            query=query,
+            offset=offset,
+            limit=limit,
+            hide_empty=hide_empty,
+        )
 
     def _fetch_pod_metrics_map(self, custom_api: client.CustomObjectsApi, namespace: str) -> Dict[str, Tuple[int, int]]:
         metrics_map: Dict[str, Tuple[int, int]] = {}
@@ -240,9 +336,11 @@ class LiveKubernetesClientProvider:
     def get_namespace_snapshot(self, cluster_id: str, namespace: str) -> Optional[Dict[str, Any]]:
         if cluster_id not in self.contexts:
             return None
-        cache = self._get_or_create_watch_cache(cluster_id)
-        if cache.wait_initial_sync(timeout=6.0):
-            return cache.get_namespace_snapshot(namespace)
+        cache = self._get_or_create_watch_cache(cluster_id, start=True)
+        # Never hammer a slow API server with 12 extra parallel LIST calls while the watch cache
+        # is already syncing in the background; return the partial cache snapshot immediately.
+        cache.wait_initial_sync(timeout=3.0)
+        return cache.get_namespace_snapshot(namespace)
 
         api_client = self._get_api_client(cluster_id)
         core_v1 = client.CoreV1Api(api_client)
@@ -665,117 +763,12 @@ class LiveKubernetesClientProvider:
     def get_cluster_state(self, cluster_id: str, namespace_filter: Optional[str] = None) -> Optional[Dict[str, Any]]:
         if cluster_id not in self.contexts:
             return None
-        cache = self._get_or_create_watch_cache(cluster_id)
-        if cache.wait_initial_sync(timeout=6.0):
-            return cache.get_cluster_state(namespace_filter=namespace_filter)
-
-        api_client = self._get_api_client(cluster_id)
-        core_v1 = client.CoreV1Api(api_client)
-        version_api = client.VersionApi(api_client)
-        custom_api = client.CustomObjectsApi(api_client)
-
-        ctx_name = self.contexts[cluster_id]
-        server_url = api_client.configuration.host or self.context_servers.get(cluster_id, "")
-        provider, region = infer_provider(ctx_name, server_url)
-        def _safe_version() -> str:
-            try:
-                return version_api.get_code(_request_timeout=8).git_version
-            except Exception:
-                return "v1.x"
-
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            f_ver = pool.submit(_safe_version)
-            f_nmetrics = pool.submit(self._fetch_node_metrics_map, custom_api)
-            f_nodes = pool.submit(core_v1.list_node, _request_timeout=8)
-            f_all_pods = pool.submit(core_v1.list_pod_for_all_namespaces, _request_timeout=8)
-            f_ns = pool.submit(core_v1.list_namespace, _request_timeout=8)
-
-            k8s_version = f_ver.result()
-            node_metrics = f_nmetrics.result()
-            raw_nodes = f_nodes.result().items
-            all_pods = f_all_pods.result().items
-            ns_items = [ns.metadata.name for ns in f_ns.result().items if ns.metadata and ns.metadata.name]
-
-        nodes: List[Dict[str, Any]] = []
-        node_pod_counts: Dict[str, int] = {}
-        for p in all_pods:
-            if p.spec and p.spec.node_name:
-                node_pod_counts[p.spec.node_name] = node_pod_counts.get(p.spec.node_name, 0) + 1
-
-        for n in raw_nodes:
-            n_name = n.metadata.name
-            labels = n.metadata.labels or {}
-            role = "control-plane" if (
-                "node-role.kubernetes.io/control-plane" in labels
-                or "node-role.kubernetes.io/master" in labels
-            ) else "worker"
-            instance_type = labels.get("node.kubernetes.io/instance-type") or labels.get("beta.kubernetes.io/instance-type") or "k8s-node"
-            zone = labels.get("topology.kubernetes.io/zone") or labels.get("failure-domain.beta.kubernetes.io/zone") or region
-            unschedulable = bool(n.spec and n.spec.unschedulable)
-            ready_cond = any(
-                c.type == "Ready" and c.status == "True"
-                for c in (n.status.conditions if n.status and n.status.conditions else [])
-            )
-            status = "SchedulingDisabled" if (unschedulable or not ready_cond) else "Ready"
-            cap = n.status.capacity if n.status and n.status.capacity else {}
-            cpu_cap = parse_cpu_millicores(cap.get("cpu")) or 4000
-            mem_cap = parse_memory_mib(cap.get("memory")) or 8192
-            cpu_used, mem_used = node_metrics.get(n_name, (0, 0))
-            kubelet_ver = n.status.node_info.kubelet_version if n.status and n.status.node_info else k8s_version
-            nodes.append(
-                {
-                    "id": f"node-{n_name}",
-                    "name": n_name,
-                    "role": role,
-                    "instanceType": instance_type,
-                    "zone": zone,
-                    "kubeletVersion": kubelet_ver,
-                    "status": status,
-                    "cpuCapacityMillicores": cpu_cap,
-                    "cpuUsedMillicores": cpu_used,
-                    "memCapacityMiB": mem_cap,
-                    "memUsedMiB": mem_used,
-                    "podCount": node_pod_counts.get(n_name, 0),
-                }
-            )
-
-        ns_names = sorted(ns_items)[:12]
-        if namespace_filter and namespace_filter in ns_items and namespace_filter not in ns_names:
-            ns_names.insert(0, namespace_filter)
-
-        namespaces: Dict[str, Any] = {}
-        degraded = False
-        target_ns_list = [namespace_filter] if (namespace_filter and namespace_filter in ns_items) else ns_names[:4]
-        for ns_name in ns_names:
-            if ns_name in target_ns_list:
-                snap = self.get_namespace_snapshot(cluster_id, ns_name)
-                if snap:
-                    namespaces[ns_name] = snap
-                    if any(p["status"] in ("CrashLoopBackOff", "Pending", "Degraded") for p in snap["pods"]):
-                        degraded = True
-            else:
-                namespaces[ns_name] = {
-                    "name": ns_name,
-                    "status": "Active",
-                    "ingresses": [],
-                    "services": [],
-                    "workloads": [],
-                    "pods": [],
-                    "configs": [],
-                }
-
-        return {
-            "id": cluster_id,
-            "name": cluster_id,
-            "contextName": ctx_name if ctx_name != "__incluster__" else "in-cluster",
-            "provider": provider,
-            "region": region,
-            "k8sVersion": k8s_version,
-            "apiServerEndpoint": server_url,
-            "status": "Degraded" if degraded else "Healthy",
-            "nodes": nodes,
-            "namespaces": namespaces,
-        }
+        self.set_active_cluster(cluster_id)
+        cache = self._get_or_create_watch_cache(cluster_id, start=True)
+        # Wait briefly so healthy clusters render immediately while slow clusters return partial
+        # state + syncStatus quickly instead of freezing the UI or triggering duplicate LIST storms.
+        cache.wait_initial_sync(timeout=3.0)
+        return cache.get_cluster_state(namespace_filter=namespace_filter)
 
     def get_pod_by_id(self, cluster_id: str, namespace: str, pod_name_or_id: str) -> Optional[Dict[str, Any]]:
         snap = self.get_namespace_snapshot(cluster_id, namespace)
@@ -794,7 +787,7 @@ class LiveKubernetesClientProvider:
                 container=target_container,
                 tail_lines=tail_lines,
                 timestamps=True,
-                _request_timeout=8,
+                _request_timeout=(10, 25),
             )
             entries: List[Dict[str, Any]] = []
             for idx, line in enumerate(raw_logs.splitlines()):
@@ -810,6 +803,25 @@ class LiveKubernetesClientProvider:
                     "level": "WARN",
                     "container": container or "kubelet",
                     "message": f"Kubernetes log stream unavailable ({e.status}): {e.reason}",
+                }
+            ]
+        except Exception as e:
+            msg = (
+                "Pod log request timed out — cluster is responding slowly. Retry shortly."
+                if is_timeout_error(e)
+                else (
+                    "Temporary connection error while reading pod logs. Retry shortly."
+                    if is_transient_k8s_error(e)
+                    else f"Unable to read pod logs: {e}"
+                )
+            )
+            return [
+                {
+                    "id": "k8s-log-timeout",
+                    "timestamp": iso_now(),
+                    "level": "WARN",
+                    "container": container or "kubelet",
+                    "message": msg,
                 }
             ]
 
@@ -829,7 +841,7 @@ class LiveKubernetesClientProvider:
                     return pod_obj.spec.containers[0].name
         if core_v1 is None:
             core_v1 = client.CoreV1Api(self._get_api_client(cluster_id))
-        pod_obj = core_v1.read_namespaced_pod(name=pod_name, namespace=namespace, _request_timeout=6)
+        pod_obj = core_v1.read_namespaced_pod(name=pod_name, namespace=namespace, _request_timeout=(8, 20))
         if pod_obj and pod_obj.spec and pod_obj.spec.containers:
             return pod_obj.spec.containers[0].name
         return None
@@ -853,7 +865,7 @@ class LiveKubernetesClientProvider:
             timestamps=True,
             follow=True,
             _preload_content=False,
-            _request_timeout=(6, 60),
+            _request_timeout=(10, 75),
         )
         return resp, (target_container or "app")
 

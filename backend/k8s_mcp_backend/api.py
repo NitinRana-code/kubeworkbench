@@ -25,6 +25,7 @@ load_dotenv()
 from k8s_mcp_backend.k8s_client import parse_k8s_log_line
 from k8s_mcp_backend.k8s_service import k8s_service
 from k8s_mcp_backend.k8s_utils import iso_now
+from k8s_mcp_backend.k8s_watch_manager import is_timeout_error, is_transient_k8s_error
 from mcp_module import mcp_client_manager, mcp_router
 
 _SAFE_K8S_NAME_RE = re.compile(r"^[a-zA-Z0-9._:@-]{1,253}$")
@@ -194,6 +195,11 @@ class WebSocketHub:
                 self._schedule_cluster_broadcast(cid, None)
             return
 
+        if namespace and namespace.startswith("__quiet__:"):
+            quiet_ns = namespace[len("__quiet__:"):] or None
+            self._schedule_cluster_broadcast(cluster_id, quiet_ns)
+            return
+
         if namespace != "__metrics__":
             self._schedule_summary_broadcast()
 
@@ -207,7 +213,7 @@ class WebSocketHub:
 
     async def _debounced_summary_broadcast(self) -> None:
         try:
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.6)
             if not self.clients:
                 return
             clusters = await asyncio.to_thread(k8s_service.get_cluster_summaries)
@@ -231,7 +237,7 @@ class WebSocketHub:
     async def _debounced_cluster_broadcast(self, cluster_id: str, namespace: Optional[str]) -> None:
         key = (cluster_id, namespace)
         try:
-            await asyncio.sleep(0.12)
+            await asyncio.sleep(0.2)
             matching = [
                 c
                 for c in list(self.clients)
@@ -342,6 +348,8 @@ class WebSocketHub:
 
         def _worker() -> None:
             seq = 0
+            transient_retries = 0
+            max_transient_retries = 3
             while not stop_event.is_set():
                 opened = None
                 try:
@@ -359,6 +367,7 @@ class WebSocketHub:
                         sub.log_resp = None
                         _force_shutdown_stream_resp(resp)
                         break
+                    transient_retries = 0
                     _safe_put({"_kind": "connected"})
 
                     while not stop_event.is_set():
@@ -384,12 +393,46 @@ class WebSocketHub:
                         "message": msg,
                     }
                     _safe_put({"_kind": "error", "entry": err_entry})
-                    # Retry briefly if container is still starting (400 BadRequest)
-                    if err.status == 400 and not stop_event.is_set():
-                        stop_event.wait(3.0)
+                    if (err.status == 400 or is_transient_k8s_error(err)) and transient_retries < max_transient_retries and not stop_event.is_set():
+                        transient_retries += 1
+                        stop_event.wait(min(8.0, 2.0 * transient_retries))
                         continue
                     break
-                except Exception:
+                except Exception as err:
+                    if is_transient_k8s_error(err) and not stop_event.is_set():
+                        reason = (
+                            "Log stream timed out — cluster responded slowly."
+                            if is_timeout_error(err)
+                            else "Log stream interrupted."
+                        )
+                        if transient_retries < max_transient_retries:
+                            transient_retries += 1
+                            _safe_put(
+                                {
+                                    "_kind": "error",
+                                    "entry": {
+                                        "id": f"k8s-log-retry-{seq}-{transient_retries}",
+                                        "timestamp": iso_now(),
+                                        "level": "WARN",
+                                        "container": "kubelet",
+                                        "message": f"{reason} Retrying ({transient_retries}/{max_transient_retries})...",
+                                    },
+                                }
+                            )
+                            stop_event.wait(min(8.0, 2.0 * transient_retries))
+                            continue
+                        _safe_put(
+                            {
+                                "_kind": "error",
+                                "entry": {
+                                    "id": f"k8s-log-timeout-{seq}",
+                                    "timestamp": iso_now(),
+                                    "level": "WARN",
+                                    "container": "kubelet",
+                                    "message": f"{reason} Switch pods or retry once the cluster responds.",
+                                },
+                            }
+                        )
                     break
                 finally:
                     sub.log_resp = None
@@ -643,6 +686,8 @@ async def cluster_websocket(websocket: WebSocket) -> None:
             sub.pod_id = pod_id
 
             if prev_cluster != cluster_id or prev_ns != namespace:
+                if prev_cluster != cluster_id:
+                    await asyncio.to_thread(k8s_service.set_active_cluster, cluster_id)
                 cluster_state = await asyncio.to_thread(
                     k8s_service.get_cluster_state,
                     cluster_id,
@@ -659,6 +704,15 @@ async def cluster_websocket(websocket: WebSocket) -> None:
                     )
                     if not ok:
                         break
+                if prev_cluster != cluster_id:
+                    clusters = await asyncio.to_thread(k8s_service.get_cluster_summaries)
+                    await sub.send_json(
+                        {
+                            "type": "clusters:update",
+                            "clusters": clusters,
+                            "k8sMode": k8s_service.mode,
+                        }
+                    )
 
             if prev_cluster != cluster_id or prev_ns != namespace or prev_pod != pod_id:
                 if pod_id:
@@ -716,6 +770,41 @@ async def get_cluster(cluster_id: str, namespace: Optional[str] = Query(default=
     if not cluster:
         raise HTTPException(status_code=404, detail=f'Cluster "{cluster_id}" not found.')
     return {"cluster": cluster, "k8sMode": k8s_service.mode}
+
+
+@app.get("/api/clusters/{cluster_id}/namespaces")
+async def list_cluster_namespaces(
+    cluster_id: str,
+    q: str = Query(default=""),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=500),
+    hide_empty: bool = Query(default=False, alias="hideEmpty"),
+) -> Dict[str, Any]:
+    page = await asyncio.to_thread(
+        k8s_service.get_cluster_namespaces,
+        cluster_id,
+        q,
+        offset,
+        limit,
+        hide_empty,
+    )
+    if page is None:
+        raise HTTPException(status_code=404, detail=f'Cluster "{cluster_id}" not found.')
+    return {"clusterId": cluster_id, **page, "k8sMode": k8s_service.mode}
+
+
+@app.post("/api/clusters/{cluster_id}/activate")
+async def activate_cluster(cluster_id: str) -> Dict[str, Any]:
+    await asyncio.to_thread(k8s_service.set_active_cluster, cluster_id)
+    clusters = await asyncio.to_thread(k8s_service.get_cluster_summaries)
+    return {"ok": True, "clusterId": cluster_id, "clusters": clusters, "k8sMode": k8s_service.mode}
+
+
+@app.post("/api/clusters/{cluster_id}/retry")
+async def retry_cluster(cluster_id: str) -> Dict[str, Any]:
+    await asyncio.to_thread(k8s_service.retry_cluster_sync, cluster_id)
+    clusters = await asyncio.to_thread(k8s_service.get_cluster_summaries)
+    return {"ok": True, "clusterId": cluster_id, "clusters": clusters, "k8sMode": k8s_service.mode}
 
 
 @app.get("/api/clusters/{cluster_id}/namespaces/{namespace}/pods/{pod_id}/telemetry")

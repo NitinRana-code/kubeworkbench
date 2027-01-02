@@ -174,6 +174,18 @@ export interface K8sNamespaceSnapshot {
   quotaUsage?: K8sNamespaceQuotaUsage;
 }
 
+export interface K8sSyncStatus {
+  syncedCore: number;
+  totalCore: number;
+  syncedKinds: number;
+  totalKinds: number;
+  slow: boolean;
+  retryingKinds: string[];
+  timedOutKinds: string[];
+  lastError: string | null;
+  lastSyncedAt: string | null;
+}
+
 export interface K8sClusterSummary {
   id: string;
   name: string;
@@ -183,9 +195,15 @@ export interface K8sClusterSummary {
   k8sVersion: string;
   status: 'Healthy' | 'Degraded';
   namespaces: string[];
+  namespaceCount?: number;
   namespacePodCounts?: Record<string, number>;
   nodeCount: number;
   podCount: number;
+  watcherState?: 'idle' | 'syncing' | 'synced';
+  syncing?: boolean;
+  slow?: boolean;
+  lastError?: string | null;
+  syncStatus?: K8sSyncStatus;
 }
 
 export interface K8sClusterState {
@@ -199,7 +217,13 @@ export interface K8sClusterState {
   status: 'Healthy' | 'Degraded';
   nodes: K8sNode[];
   namespaces: Record<string, K8sNamespaceSnapshot>;
+  namespaceNames?: string[];
+  namespaceCount?: number;
   namespacePodCounts?: Record<string, number>;
+  syncing?: boolean;
+  slow?: boolean;
+  lastError?: string | null;
+  syncStatus?: K8sSyncStatus;
 }
 
 export interface TopologyNode {

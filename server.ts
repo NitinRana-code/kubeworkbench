@@ -247,7 +247,7 @@ async function startServer() {
 
     const transport = backend.isHttps ? https : http;
     const isMcpRoute = req.originalUrl.startsWith('/api/mcp');
-    const proxyTimeoutMs = isMcpRoute ? 60000 : 20000;
+    const proxyTimeoutMs = isMcpRoute ? 60000 : 35000;
 
     const proxyReq = transport.request(
       {

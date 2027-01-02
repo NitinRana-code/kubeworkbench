@@ -11,6 +11,7 @@ import {
   Info,
   KeyRound,
   Layers,
+  Loader2,
   Map as MapIcon,
   Maximize2,
   MessageSquare,
@@ -1702,14 +1703,26 @@ export function TopologyGraph({
             className="absolute inset-0 flex items-center justify-center p-6 pointer-events-none cursor-default"
           >
             <div className="bg-white/95 dark:bg-[#0F1624]/95 border border-slate-200 dark:border-slate-800 rounded-lg px-5 py-4 text-center max-w-sm shadow-xs pointer-events-auto">
+              {(cluster?.syncing || cluster?.slow) && filterMode === 'all' && (
+                <Loader2
+                  className="w-5 h-5 animate-spin text-blue-600 dark:text-blue-400 mx-auto mb-2"
+                  aria-hidden="true"
+                />
+              )}
               <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
                 {filterMode === 'issues'
                   ? `No unhealthy resources in ${namespace}`
+                  : cluster?.syncing || cluster?.slow
+                  ? `Syncing resources in ${namespace}...`
                   : `No resources in ${namespace}`}
               </p>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 {filterMode === 'issues'
                   ? 'All tracked components in this namespace are currently healthy.'
+                  : cluster?.lastError
+                  ? `${cluster.lastError}. Cached data appears automatically as pages finish.`
+                  : cluster?.syncing
+                  ? 'The cluster is still responding. Topology links will appear as soon as core resources arrive.'
                   : 'Deploy a workload or switch namespaces in the sidebar to inspect live topology links.'}
               </p>
               {filterMode !== 'all' && (

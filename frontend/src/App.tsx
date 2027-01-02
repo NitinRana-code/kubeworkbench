@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { LayoutGrid, Plus, RotateCcw } from 'lucide-react';
+import { AlertTriangle, LayoutGrid, Loader2, Plus, RotateCcw } from 'lucide-react';
 import { ContextSwitchModal } from './components/ContextSwitchModal';
 import { McpChatWindow } from './components/McpChatWindow';
 import { McpInputModal } from './components/McpInputModal';
@@ -47,6 +47,20 @@ function pickDefaultNamespace(summary: K8sClusterSummary | undefined): string {
   if (summary.namespaces.includes('default')) return 'default';
   const anyActive = summary.namespaces.find((ns) => (counts[ns] ?? 0) > 0);
   return anyActive ?? summary.namespaces[0];
+}
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 15000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 type ResizeDragKind = 'workspace-vertical' | 'chat-horizontal' | 'chat-vertical';
@@ -328,9 +342,12 @@ export default function App() {
     selectedPodIdRef.current = selectedPodId;
   }, [selectedPodId]);
 
+  const stateRequestSeqRef = useRef(0);
+  const [retryingCluster, setRetryingCluster] = useState(false);
+
   const fetchClusterSummaries = useCallback(async () => {
     try {
-      const res = await fetch('/api/clusters');
+      const res = await fetchWithTimeout('/api/clusters', {}, 15000);
       if (!res.ok) return;
       const data = await res.json();
       const list = (data.clusters ?? []) as K8sClusterSummary[];
@@ -344,6 +361,8 @@ export default function App() {
           setSelectedPodId(null);
           setPodLogs([]);
         } else if (
+          matched.watcherState !== 'idle' &&
+          !matched.syncing &&
           matched.namespaces.length > 0 &&
           !matched.namespaces.includes(activeNamespaceRef.current)
         ) {
@@ -353,16 +372,24 @@ export default function App() {
         }
       }
     } catch {
-      // ignore transient network errors on initial fetch
+      // ignore transient network/timeout errors; WebSocket & Retry remain available
     }
   }, []);
 
   const fetchClusterState = useCallback(async (clusterId: string, namespace?: string) => {
+    const seq = ++stateRequestSeqRef.current;
     try {
       const nsQuery = namespace ? `?namespace=${encodeURIComponent(namespace)}` : '';
-      const res = await fetch(`/api/clusters/${encodeURIComponent(clusterId)}${nsQuery}`);
+      const res = await fetchWithTimeout(
+        `/api/clusters/${encodeURIComponent(clusterId)}${nsQuery}`,
+        {},
+        20000
+      );
       if (!res.ok) return null;
       const data = await res.json();
+      if (seq !== stateRequestSeqRef.current || clusterId !== activeClusterIdRef.current) {
+        return null;
+      }
       const cluster = data.cluster as K8sClusterState;
       setClusterState(cluster);
       return cluster;
@@ -445,6 +472,8 @@ export default function App() {
               setSelectedPodId(null);
               setPodLogs([]);
             } else if (
+              matched.watcherState !== 'idle' &&
+              !matched.syncing &&
               matched.namespaces.length > 0 &&
               !matched.namespaces.includes(activeNamespaceRef.current)
             ) {
@@ -597,6 +626,55 @@ export default function App() {
     setSelectedPodId(null);
     setPodLogs([]);
   };
+
+  const handleActivateCluster = useCallback(async (clusterId: string) => {
+    setClusters((prev) =>
+      prev.map((c) =>
+        c.id === clusterId ? { ...c, watcherState: 'syncing', syncing: true } : c
+      )
+    );
+    try {
+      const res = await fetchWithTimeout(
+        `/api/clusters/${encodeURIComponent(clusterId)}/activate`,
+        { method: 'POST' },
+        20000
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.clusters)) {
+        setClusters(data.clusters as K8sClusterSummary[]);
+      }
+    } catch {
+      // watcher updates will arrive over WebSocket once connected
+    }
+  }, []);
+
+  const handleRetryCluster = useCallback(
+    async (clusterId: string) => {
+      setRetryingCluster(true);
+      try {
+        const res = await fetchWithTimeout(
+          `/api/clusters/${encodeURIComponent(clusterId)}/retry`,
+          { method: 'POST' },
+          20000
+        );
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data.clusters)) {
+            setClusters(data.clusters as K8sClusterSummary[]);
+          }
+        }
+        if (clusterId === activeClusterIdRef.current) {
+          await fetchClusterState(clusterId, activeNamespaceRef.current);
+        }
+      } catch {
+        // retry stays non-blocking; background watchers continue backing off
+      } finally {
+        setRetryingCluster(false);
+      }
+    },
+    [fetchClusterState]
+  );
 
   const handleClosePane = (pane: WorkbenchPaneKey) => {
     setOpenPanes((prev) => ({ ...prev, [pane]: false }));
@@ -876,6 +954,7 @@ export default function App() {
         onSelectFocus={handleSelectFocus}
         onTogglePane={handleTogglePane}
         onChangeTheme={setTheme}
+        onOpenContextModal={() => setContextModalOpen(true)}
         onGoHome={handleRestoreAllPanes}
       />
 
@@ -907,6 +986,56 @@ export default function App() {
           namespace={activeNamespace}
           onAskMcp={handleAskMcpFromWorkspace}
         />
+
+        {/* Conditional Slow-Cluster / Sync-Retry Notice */}
+        {(() => {
+          const summary = clusters.find((c) => c.id === activeClusterId);
+          const matchingState = clusterState?.id === activeClusterId ? clusterState : null;
+          const syncStatus = matchingState?.syncStatus ?? summary?.syncStatus;
+          const isSlow = Boolean(matchingState?.slow || summary?.slow || syncStatus?.slow);
+          const lastError = matchingState?.lastError ?? summary?.lastError ?? syncStatus?.lastError;
+          const isSyncing = Boolean(matchingState?.syncing || summary?.syncing);
+          const nsPods = matchingState?.namespaces[activeNamespace]?.pods ?? [];
+          const showNotice = isSlow || Boolean(lastError) || (isSyncing && nsPods.length === 0);
+          if (!showNotice) return null;
+
+          const progressLabel = syncStatus
+            ? ` (${syncStatus.syncedCore}/${syncStatus.totalCore} core)`
+            : '';
+
+          return (
+            <div
+              role="status"
+              className={`shrink-0 mx-3 mt-2.5 px-3 py-2 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-xs ${
+                isSlow || lastError
+                  ? 'bg-amber-50/90 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-200'
+                  : 'bg-blue-50/80 dark:bg-blue-950/30 border-blue-200 dark:border-blue-800/70 text-blue-900 dark:text-blue-200'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {isSlow || lastError ? (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                )}
+                <span className="truncate">
+                  {lastError
+                    ? `${activeClusterId}: ${lastError}${progressLabel}`
+                    : `Syncing ${activeClusterId}${progressLabel} — resources appear automatically as pages arrive.`}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={retryingCluster}
+                onClick={() => handleRetryCluster(activeClusterId)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-current/25 bg-white/70 dark:bg-[#0F1624]/70 hover:bg-white dark:hover:bg-[#0F1624] font-medium transition-colors cursor-pointer disabled:opacity-60"
+              >
+                <RotateCcw className={`w-3 h-3 ${retryingCluster ? 'animate-spin' : ''}`} aria-hidden="true" />
+                {retryingCluster ? 'Retrying...' : 'Retry now'}
+              </button>
+            </div>
+          );
+        })()}
 
         {/* Instant Restore Bar for Closed Split-View Tabs */}
         {hasClosedSplitPanes && (showTopology || showTelemetry || showChat) && (
@@ -1178,6 +1307,8 @@ export default function App() {
         activeClusterId={activeClusterId}
         activeNamespace={activeNamespace}
         onSelectContext={handleSelectContext}
+        onActivateCluster={handleActivateCluster}
+        onRetryCluster={handleRetryCluster}
         onClose={() => setContextModalOpen(false)}
       />
     </div>

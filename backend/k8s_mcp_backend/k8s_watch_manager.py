@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import random
+import socket
 import threading
-import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -28,12 +29,213 @@ CORE_REQUIRED_KINDS = (
     "statefulsets",
 )
 
+NAMESPACED_KINDS = (
+    "pods",
+    "services",
+    "endpoints",
+    "deployments",
+    "statefulsets",
+    "daemonsets",
+    "jobs",
+    "cronjobs",
+    "ingresses",
+    "configmaps",
+    "secrets",
+    "pvcs",
+    "serviceaccounts",
+    "resource_quotas",
+)
+
+SUMMARY_IMPACT_KINDS = frozenset({"namespaces", "nodes", "pods"})
+
+# Keep metrics history compact to bound memory on clusters with thousands of pods.
+MAX_METRICS_HISTORY_POINTS = 36
+DEFAULT_LIST_PAGE_LIMIT = 500
+MIN_LIST_PAGE_LIMIT = 50
+TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def is_timeout_error(err: BaseException) -> bool:
+    """Detect socket/urllib3/API-server timeouts including wrapped MaxRetryError."""
+    if isinstance(err, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(err, ApiException):
+        return err.status in (408, 504)
+    name = type(err).__name__.lower()
+    if "timeout" in name:
+        return True
+    msg = str(err).lower()
+    return "timed out" in msg or "read timeout" in msg or "connect timeout" in msg
+
+
+def is_transient_k8s_error(err: BaseException) -> bool:
+    """Return True for timeouts, network drops, throttling, and temporary 5xx API responses."""
+    if is_timeout_error(err):
+        return True
+    if isinstance(err, ApiException):
+        return err.status in TRANSIENT_HTTP_STATUSES
+    name = type(err).__name__.lower()
+    if any(tok in name for tok in ("protocolerror", "connectionerror", "maxretryerror", "chunkedencoding")):
+        return True
+    msg = str(err).lower()
+    return any(tok in msg for tok in ("connection reset", "connection aborted", "broken pipe", "temporarily unavailable"))
+
+
+def format_sync_error(err: BaseException) -> str:
+    if is_timeout_error(err):
+        return "API server timed out — retrying with smaller pages"
+    if isinstance(err, ApiException):
+        if err.status == 429:
+            return "API server rate-limited requests (429) — backing off"
+        if err.status in (502, 503, 504):
+            return f"API server temporarily unavailable ({err.status}) — retrying"
+        return f"API error ({err.status}): {err.reason or 'request failed'}"
+    return "Temporary connection issue — retrying"
+
+
+def _pod_is_degraded(pod_obj: Any) -> bool:
+    status = getattr(pod_obj, "status", None)
+    if not status:
+        return False
+    phase = status.phase or "Pending"
+    if phase not in ("Running", "Succeeded"):
+        return True
+    for cs in (status.container_statuses or []):
+        state = getattr(cs, "state", None)
+        waiting = getattr(state, "waiting", None) if state else None
+        if waiting and getattr(waiting, "reason", None):
+            return True
+    return False
+
+
+def _extract_pod_requests(pod_obj: Any) -> Tuple[int, int]:
+    cpu_req = 0
+    mem_req = 0
+    spec = getattr(pod_obj, "spec", None)
+    containers = getattr(spec, "containers", None) if spec else None
+    if containers:
+        for c in containers:
+            res = getattr(c, "resources", None)
+            reqs = getattr(res, "requests", None) if res else None
+            if reqs:
+                cpu_req += parse_cpu_millicores(reqs.get("cpu"))
+                mem_req += parse_memory_mib(reqs.get("memory"))
+    return cpu_req, mem_req
+
+
+def _list_all_paginated(
+    list_fn: Callable[..., Any],
+    stop_event: Optional[threading.Event] = None,
+    limit: int = DEFAULT_LIST_PAGE_LIMIT,
+    request_timeout: Any = (10, 45),
+    max_pages: int = 250,
+    max_page_retries: int = 3,
+    on_retry: Optional[Callable[[int, int, BaseException], None]] = None,
+) -> Tuple[List[Any], Optional[str]]:
+    """Fetch all items from a Kubernetes LIST endpoint using limit + _continue chunking.
+
+    On slow clusters experiencing timeouts or 5xx responses:
+    - Retries the failing page with jittered exponential backoff.
+    - Dynamically halves page size (500 -> 250 -> 100 -> 50) on timeout so large pages recover.
+    - Falls back cleanly to a single unpaginated LIST if a wrapper/mock rejects pagination kwargs.
+    """
+    items: List[Any] = []
+    rv: Optional[str] = None
+    continue_token: Optional[str] = None
+    current_limit = max(MIN_LIST_PAGE_LIMIT, limit)
+    timeout_arg: Any = request_timeout
+
+    page_idx = 0
+    restarted_expired = False
+    while page_idx < max_pages:
+        if stop_event is not None and stop_event.is_set():
+            break
+
+        resp = None
+        for attempt in range(max_page_retries + 1):
+            if stop_event is not None and stop_event.is_set():
+                return items, rv
+            try:
+                kwargs: Dict[str, Any] = {
+                    "limit": current_limit,
+                    "_request_timeout": timeout_arg,
+                }
+                if continue_token:
+                    kwargs["_continue"] = continue_token
+                resp = list_fn(**kwargs)
+                break
+            except TypeError:
+                # Compatibility fallback for wrappers rejecting tuple timeouts or pagination kwargs
+                if isinstance(timeout_arg, tuple):
+                    timeout_arg = timeout_arg[1]
+                    continue
+                scalar_timeout = timeout_arg if isinstance(timeout_arg, (int, float)) else 45
+                resp = list_fn(_request_timeout=scalar_timeout)
+                page_items = getattr(resp, "items", []) or []
+                meta = getattr(resp, "metadata", None)
+                return list(page_items), getattr(meta, "resource_version", None)
+            except ApiException as err:
+                # Expired continue token (410) -> restart pagination once from the beginning
+                if err.status == 410 and continue_token is not None and not restarted_expired:
+                    restarted_expired = True
+                    items.clear()
+                    rv = None
+                    continue_token = None
+                    page_idx = 0
+                    resp = None
+                    break
+                if attempt < max_page_retries and is_transient_k8s_error(err):
+                    if is_timeout_error(err) and current_limit > MIN_LIST_PAGE_LIMIT:
+                        current_limit = max(MIN_LIST_PAGE_LIMIT, current_limit // 2)
+                    if on_retry:
+                        on_retry(attempt + 1, current_limit, err)
+                    delay = min(12.0, (1.5 ** attempt) + random.uniform(0.1, 0.6))
+                    if stop_event is not None:
+                        stop_event.wait(delay)
+                    continue
+                raise
+            except Exception as err:
+                if attempt < max_page_retries and is_transient_k8s_error(err):
+                    if is_timeout_error(err) and current_limit > MIN_LIST_PAGE_LIMIT:
+                        current_limit = max(MIN_LIST_PAGE_LIMIT, current_limit // 2)
+                    if on_retry:
+                        on_retry(attempt + 1, current_limit, err)
+                    delay = min(12.0, (1.5 ** attempt) + random.uniform(0.1, 0.6))
+                    if stop_event is not None:
+                        stop_event.wait(delay)
+                    continue
+                raise
+
+        if resp is None:
+            # Restarted due to expired 410 token
+            continue
+
+        page_items = getattr(resp, "items", []) or []
+        items.extend(page_items)
+
+        meta = getattr(resp, "metadata", None)
+        page_rv = getattr(meta, "resource_version", None) if meta else None
+        if page_rv:
+            rv = page_rv
+
+        next_token = getattr(meta, "_continue", None) if meta else None
+        if not next_token:
+            break
+        continue_token = next_token
+        page_idx += 1
+
+    return items, rv
+
 
 class ClusterWatchCache:
     """Shared cluster-wide Kubernetes Watch informer cache for a single cluster context.
 
-    Maintains one long-lived Watch stream per resource kind across all namespaces so any
-    number of WebSocket clients can read updates in <2ms without repeated K8s LIST polling.
+    Optimized for large multi-cluster kubeconfigs (500+ namespaces, thousands of pods):
+    - Paginated initial LIST requests (limit=500 + _continue tokens).
+    - Per-namespace secondary indices for O(objects in namespace) snapshot reads.
+    - O(1) maintained degraded-pod set, node-pod counts, and cluster capacity totals.
+    - Automatic memory cleanup on pod deletion and full re-sync.
+    - Adaptive metrics polling cadence based on active-cluster priority and pod count.
     """
 
     def __init__(
@@ -52,16 +254,22 @@ class ClusterWatchCache:
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._core_synced_event = threading.Event()
         self._started = False
+        self._is_active_cluster = False
         self._synced_kinds: Set[str] = set()
+        self._retrying_kinds: Dict[str, str] = {}
+        self._timed_out_kinds: Set[str] = set()
+        self._last_sync_error: Optional[str] = None
+        self._last_sync_at: Optional[str] = None
         self._threads: List[threading.Thread] = []
         self._active_watches: List[watch.Watch] = []
 
         self.k8s_version: str = "v1.x"
         self.server_url: str = server_hint
 
-        # In-memory Kubernetes resource stores
+        # Flat resource stores (preserved for backwards compatibility)
         self.namespaces: Dict[str, Any] = {}
         self.nodes: Dict[str, Any] = {}
         self.pods: Dict[Tuple[str, str], Any] = {}
@@ -79,6 +287,18 @@ class ClusterWatchCache:
         self.serviceaccounts: Dict[Tuple[str, str], Any] = {}
         self.resource_quotas: Dict[Tuple[str, str], Any] = {}
 
+        # Per-namespace secondary indices: kind -> namespace -> {name: obj}
+        self._by_ns: Dict[str, Dict[str, Dict[str, Any]]] = {k: {} for k in NAMESPACED_KINDS}
+
+        # O(1) maintained aggregate indices
+        self._degraded_pods: Set[Tuple[str, str]] = set()
+        self._node_pod_counts: Dict[str, int] = {}
+        self._pod_node_map: Dict[Tuple[str, str], str] = {}
+        self._pod_request_cache: Dict[Tuple[str, str], Tuple[int, int]] = {}
+        self._sorted_namespaces_cache: Optional[List[str]] = None
+        self._cluster_cpu_cap: int = 0
+        self._cluster_mem_cap: int = 0
+
         # Metrics cache: (namespace, pod_name) -> (cpu_m, mem_mib), node_name -> (cpu_m, mem_mib)
         self.pod_metrics: Dict[Tuple[str, str], Tuple[int, int]] = {}
         self.node_metrics: Dict[str, Tuple[int, int]] = {}
@@ -86,6 +306,26 @@ class ClusterWatchCache:
 
     def set_change_listener(self, cb: Optional[Callable[[str, Optional[str]], None]]) -> None:
         self._on_change = cb
+
+    def set_active_cluster(self, active: bool) -> None:
+        with self._lock:
+            self._is_active_cluster = active
+
+    @property
+    def is_started(self) -> bool:
+        return self._started
+
+    def wake_retry(self) -> None:
+        """Immediately wake any watch/metrics loops sleeping in timeout backoff."""
+        with self._lock:
+            self._last_sync_error = None
+        self._wake_event.set()
+        self._emit_change(None)
+
+    def _wait_backoff(self, seconds: float) -> None:
+        end_wait = self._wake_event.wait(timeout=seconds)
+        if end_wait:
+            self._wake_event.clear()
 
     def _emit_change(self, namespace: Optional[str]) -> None:
         cb = self._on_change
@@ -102,11 +342,18 @@ class ClusterWatchCache:
             self._started = True
             self._stop_event.clear()
 
-            api_client = self._api_client_factory()
-            self.server_url = api_client.configuration.host or self.server_hint
+            try:
+                api_client = self._api_client_factory()
+                self.server_url = api_client.configuration.host or self.server_hint
+            except Exception:
+                self.server_url = self.server_hint
 
             # Version check in background so start() is non-blocking
-            t_ver = threading.Thread(target=self._fetch_version_once, daemon=True, name=f"k8s-ver-{self.cluster_id}")
+            t_ver = threading.Thread(
+                target=self._fetch_version_once,
+                daemon=True,
+                name=f"k8s-ver-{self.cluster_id}",
+            )
             t_ver.start()
             self._threads.append(t_ver)
 
@@ -149,6 +396,7 @@ class ClusterWatchCache:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         with self._lock:
             for w in list(self._active_watches):
                 try:
@@ -164,24 +412,206 @@ class ClusterWatchCache:
         self.start()
         return self._core_synced_event.wait(timeout=timeout)
 
-    def _fetch_version_once(self) -> None:
-        try:
-            ac = self._api_client_factory()
-            ver = client.VersionApi(ac).get_code(_request_timeout=8)
-            with self._lock:
-                self.k8s_version = getattr(ver, "git_version", "v1.x")
-            self._emit_change(None)
-        except Exception:
-            pass
-
     def _get_store(self, kind: str) -> Dict[Any, Any]:
         return getattr(self, kind)
+
+    def _recompute_node_capacity_locked(self) -> None:
+        cpu_cap_total = 0
+        mem_cap_total = 0
+        for n in self.nodes.values():
+            status = getattr(n, "status", None)
+            cap = getattr(status, "capacity", None) if status else None
+            cap_dict = cap or {}
+            cpu_cap_total += parse_cpu_millicores(cap_dict.get("cpu")) or 4000
+            mem_cap_total += parse_memory_mib(cap_dict.get("memory")) or 8192
+        self._cluster_cpu_cap = cpu_cap_total
+        self._cluster_mem_cap = mem_cap_total
+
+    def _get_sorted_namespaces_locked(self) -> List[str]:
+        if self._sorted_namespaces_cache is None:
+            self._sorted_namespaces_cache = sorted(self.namespaces.keys())
+        return self._sorted_namespaces_cache
+
+    def _set_pod_indices_locked(self, key: Tuple[str, str], obj: Any) -> None:
+        if _pod_is_degraded(obj):
+            self._degraded_pods.add(key)
+        else:
+            self._degraded_pods.discard(key)
+
+        prev_node = self._pod_node_map.get(key)
+        spec = getattr(obj, "spec", None)
+        new_node = getattr(spec, "node_name", None) if spec else None
+        if prev_node != new_node:
+            if prev_node:
+                prev_count = self._node_pod_counts.get(prev_node, 0) - 1
+                if prev_count <= 0:
+                    self._node_pod_counts.pop(prev_node, None)
+                else:
+                    self._node_pod_counts[prev_node] = prev_count
+            if new_node:
+                self._node_pod_counts[new_node] = self._node_pod_counts.get(new_node, 0) + 1
+                self._pod_node_map[key] = new_node
+            else:
+                self._pod_node_map.pop(key, None)
+
+        self._pod_request_cache[key] = _extract_pod_requests(obj)
+
+    def _delete_pod_indices_locked(self, key: Tuple[str, str]) -> None:
+        self._degraded_pods.discard(key)
+        prev_node = self._pod_node_map.pop(key, None)
+        if prev_node:
+            prev_count = self._node_pod_counts.get(prev_node, 0) - 1
+            if prev_count <= 0:
+                self._node_pod_counts.pop(prev_node, None)
+            else:
+                self._node_pod_counts[prev_node] = prev_count
+        self._pod_request_cache.pop(key, None)
+        self.pod_metrics.pop(key, None)
+        self.metrics_history.pop(key, None)
+
+    def _replace_store_locked(self, kind: str, namespaced: bool, items: List[Any]) -> None:
+        store = self._get_store(kind)
+        store.clear()
+
+        if namespaced:
+            ns_index = self._by_ns[kind]
+            ns_index.clear()
+            if kind == "pods":
+                self._degraded_pods.clear()
+                self._node_pod_counts.clear()
+                self._pod_node_map.clear()
+                self._pod_request_cache.clear()
+                alive_keys: Set[Tuple[str, str]] = set()
+            else:
+                alive_keys = set()
+
+            for obj in items:
+                meta = getattr(obj, "metadata", None)
+                name = getattr(meta, "name", None)
+                if not name:
+                    continue
+                ns = getattr(meta, "namespace", "default") or "default"
+                key = (ns, name)
+                store[key] = obj
+                bucket = ns_index.get(ns)
+                if bucket is None:
+                    bucket = {}
+                    ns_index[ns] = bucket
+                bucket[name] = obj
+
+                if kind == "pods":
+                    alive_keys.add(key)
+                    self._set_pod_indices_locked(key, obj)
+
+            if kind == "pods":
+                for stale_key in list(self.metrics_history.keys()):
+                    if stale_key not in alive_keys:
+                        self.metrics_history.pop(stale_key, None)
+                for stale_key in list(self.pod_metrics.keys()):
+                    if stale_key not in alive_keys:
+                        self.pod_metrics.pop(stale_key, None)
+        else:
+            for obj in items:
+                meta = getattr(obj, "metadata", None)
+                name = getattr(meta, "name", None)
+                if not name:
+                    continue
+                store[name] = obj
+            if kind == "namespaces":
+                self._sorted_namespaces_cache = None
+            elif kind == "nodes":
+                self._recompute_node_capacity_locked()
+
+    def _upsert_object_locked(self, kind: str, namespaced: bool, name: str, obj: Any, ns: str = "default") -> None:
+        store = self._get_store(kind)
+        if namespaced:
+            key: Any = (ns, name)
+            store[key] = obj
+            ns_index = self._by_ns[kind]
+            bucket = ns_index.get(ns)
+            if bucket is None:
+                bucket = {}
+                ns_index[ns] = bucket
+            bucket[name] = obj
+            if kind == "pods":
+                self._set_pod_indices_locked(key, obj)
+        else:
+            store[name] = obj
+            if kind == "namespaces":
+                self._sorted_namespaces_cache = None
+            elif kind == "nodes":
+                self._recompute_node_capacity_locked()
+
+    def _delete_object_locked(self, kind: str, namespaced: bool, name: str, ns: str = "default") -> None:
+        store = self._get_store(kind)
+        if namespaced:
+            key: Any = (ns, name)
+            store.pop(key, None)
+            bucket = self._by_ns[kind].get(ns)
+            if bucket is not None:
+                bucket.pop(name, None)
+                if not bucket:
+                    self._by_ns[kind].pop(ns, None)
+            if kind == "pods":
+                self._delete_pod_indices_locked(key)
+        else:
+            store.pop(name, None)
+            if kind == "namespaces":
+                self._sorted_namespaces_cache = None
+            elif kind == "nodes":
+                self._recompute_node_capacity_locked()
+
+    def _fetch_version_once(self) -> None:
+        backoff = 2.0
+        for _ in range(4):
+            if self._stop_event.is_set():
+                return
+            try:
+                ac = self._api_client_factory()
+                ver = client.VersionApi(ac).get_code(_request_timeout=(10, 20))
+                with self._lock:
+                    self.k8s_version = getattr(ver, "git_version", "v1.x")
+                self._emit_change(None)
+                return
+            except Exception:
+                self._wait_backoff(backoff)
+                backoff = min(15.0, backoff * 2.0)
 
     def _mark_synced(self, kind: str) -> None:
         with self._lock:
             self._synced_kinds.add(kind)
+            self._retrying_kinds.pop(kind, None)
+            self._timed_out_kinds.discard(kind)
+            self._last_sync_at = iso_now()
+            if not self._retrying_kinds:
+                self._last_sync_error = None
             if all(k in self._synced_kinds for k in CORE_REQUIRED_KINDS):
                 self._core_synced_event.set()
+
+    def _record_kind_error(self, kind: str, err: BaseException) -> None:
+        reason = format_sync_error(err)
+        timed_out = is_timeout_error(err)
+        with self._lock:
+            self._retrying_kinds[kind] = reason
+            if timed_out:
+                self._timed_out_kinds.add(kind)
+            self._last_sync_error = reason
+        self._emit_change(None if kind in SUMMARY_IMPACT_KINDS else "__quiet__:")
+
+    def _build_sync_status_locked(self) -> Dict[str, Any]:
+        total_kinds = 2 + len(NAMESPACED_KINDS)
+        core_synced = sum(1 for k in CORE_REQUIRED_KINDS if k in self._synced_kinds)
+        return {
+            "syncedCore": core_synced,
+            "totalCore": len(CORE_REQUIRED_KINDS),
+            "syncedKinds": len(self._synced_kinds),
+            "totalKinds": total_kinds,
+            "slow": bool(self._timed_out_kinds or self._retrying_kinds),
+            "retryingKinds": sorted(self._retrying_kinds.keys()),
+            "timedOutKinds": sorted(self._timed_out_kinds),
+            "lastError": self._last_sync_error,
+            "lastSyncedAt": self._last_sync_at,
+        }
 
     def _watch_resource_loop(
         self,
@@ -189,57 +619,79 @@ class ClusterWatchCache:
         namespaced: bool,
         fn_builder: Callable[[client.ApiClient], Callable[..., Any]],
     ) -> None:
-        backoff = 1.0
+        backoff = 1.5
+        # Heavy cluster-wide kinds get longer read timeouts with adaptive page shrinking
+        page_timeout: Tuple[int, int] = (
+            (10, 60) if kind in ("pods", "configmaps", "secrets", "endpoints") else (10, 40)
+        )
+
+        def _on_page_retry(_attempt: int, _limit: int, err: BaseException) -> None:
+            self._record_kind_error(kind, err)
+
         while not self._stop_event.is_set():
             api_client = self._api_client_factory()
             list_fn = fn_builder(api_client)
             rv: Optional[str] = None
 
             try:
-                initial = list_fn(_request_timeout=10)
-                items = getattr(initial, "items", []) or []
-                rv = getattr(getattr(initial, "metadata", None), "resource_version", None)
+                items, rv = _list_all_paginated(
+                    list_fn,
+                    stop_event=self._stop_event,
+                    limit=DEFAULT_LIST_PAGE_LIMIT,
+                    request_timeout=page_timeout,
+                    max_page_retries=3,
+                    on_retry=_on_page_retry,
+                )
+                if self._stop_event.is_set():
+                    return
 
                 with self._lock:
-                    store = self._get_store(kind)
-                    store.clear()
-                    for obj in items:
-                        meta = getattr(obj, "metadata", None)
-                        name = getattr(meta, "name", None)
-                        if not name:
-                            continue
-                        if namespaced:
-                            ns = getattr(meta, "namespace", "default") or "default"
-                            store[(ns, name)] = obj
-                        else:
-                            store[name] = obj
+                    self._replace_store_locked(kind, namespaced, items)
 
                 self._mark_synced(kind)
-                self._emit_change(None)
-                backoff = 1.0
+                if kind in SUMMARY_IMPACT_KINDS:
+                    self._emit_change(None)
+                else:
+                    self._emit_change("__quiet__:")
+                backoff = 1.5
             except ApiException as err:
                 if err.status in (403, 404):
                     self._mark_synced(kind)
-                    self._stop_event.wait(60.0)
+                    self._wait_backoff(60.0)
                     continue
-                self._stop_event.wait(backoff)
-                backoff = min(8.0, backoff * 1.5)
+                self._record_kind_error(kind, err)
+                jitter = random.uniform(0.1, 0.7)
+                self._wait_backoff(backoff + jitter)
+                backoff = min(30.0, backoff * 1.6)
                 continue
-            except Exception:
-                self._stop_event.wait(backoff)
-                backoff = min(8.0, backoff * 1.5)
+            except Exception as err:
+                self._record_kind_error(kind, err)
+                jitter = random.uniform(0.1, 0.7)
+                self._wait_backoff(backoff + jitter)
+                backoff = min(30.0, backoff * 1.6)
                 continue
 
-            # Enter long-lived Watch stream from resourceVersion
+            # Enter long-lived Watch stream from resourceVersion (keeps cached data intact on timeout)
             while not self._stop_event.is_set():
                 w = watch.Watch()
                 with self._lock:
                     self._active_watches.append(w)
                 try:
-                    kwargs: Dict[str, Any] = {"timeout_seconds": 45, "_request_timeout": 55}
+                    kwargs: Dict[str, Any] = {
+                        "timeout_seconds": 60,
+                        "_request_timeout": (10, 75),
+                        "allow_watch_bookmarks": True,
+                    }
                     if rv:
                         kwargs["resource_version"] = rv
-                    for event in w.stream(list_fn, **kwargs):
+                    try:
+                        stream = w.stream(list_fn, **kwargs)
+                    except TypeError:
+                        kwargs.pop("allow_watch_bookmarks", None)
+                        kwargs["_request_timeout"] = 75
+                        stream = w.stream(list_fn, **kwargs)
+
+                    for event in stream:
                         if self._stop_event.is_set():
                             break
                         ev_type = event.get("type")
@@ -266,21 +718,28 @@ class ClusterWatchCache:
 
                         affected_ns: Optional[str] = None
                         with self._lock:
-                            store = self._get_store(kind)
+                            self._retrying_kinds.pop(kind, None)
+                            self._timed_out_kinds.discard(kind)
+                            if not self._retrying_kinds:
+                                self._last_sync_error = None
                             if namespaced:
                                 ns = getattr(meta, "namespace", "default") or "default"
-                                key: Any = (ns, name)
                                 affected_ns = ns
+                                if ev_type == "DELETED":
+                                    self._delete_object_locked(kind, True, name, ns)
+                                elif ev_type in ("ADDED", "MODIFIED"):
+                                    self._upsert_object_locked(kind, True, name, obj, ns)
                             else:
-                                key = name
+                                if ev_type == "DELETED":
+                                    self._delete_object_locked(kind, False, name)
+                                elif ev_type in ("ADDED", "MODIFIED"):
+                                    self._upsert_object_locked(kind, False, name, obj)
 
-                            if ev_type == "DELETED":
-                                store.pop(key, None)
-                            elif ev_type in ("ADDED", "MODIFIED"):
-                                store[key] = obj
-
-                        self._emit_change(affected_ns)
-                    backoff = 1.0
+                        if kind in SUMMARY_IMPACT_KINDS:
+                            self._emit_change(affected_ns)
+                        else:
+                            self._emit_change(f"__quiet__:{affected_ns or ''}")
+                    backoff = 1.5
                     if rv is None:
                         break
                 except ApiException as err:
@@ -288,19 +747,36 @@ class ClusterWatchCache:
                         rv = None
                         break
                     if err.status in (403, 404):
-                        self._stop_event.wait(60.0)
+                        self._wait_backoff(60.0)
                         break
-                    self._stop_event.wait(backoff)
-                    backoff = min(8.0, backoff * 1.5)
+                    self._record_kind_error(kind, err)
+                    jitter = random.uniform(0.1, 0.7)
+                    self._wait_backoff(backoff + jitter)
+                    backoff = min(30.0, backoff * 1.6)
                     break
-                except Exception:
-                    self._stop_event.wait(backoff)
-                    backoff = min(8.0, backoff * 1.5)
+                except Exception as err:
+                    if not is_timeout_error(err):
+                        self._record_kind_error(kind, err)
+                    jitter = random.uniform(0.1, 0.7)
+                    self._wait_backoff(backoff + jitter)
+                    backoff = min(30.0, backoff * 1.6)
                     break
                 finally:
                     with self._lock:
                         if w in self._active_watches:
                             self._active_watches.remove(w)
+
+    def _compute_metrics_interval(self) -> float:
+        with self._lock:
+            is_active = self._is_active_cluster
+            pod_count = len(self.pods)
+        if not is_active:
+            return 30.0
+        if pod_count > 1000:
+            return 20.0
+        if pod_count > 250:
+            return 10.0
+        return 5.0
 
     def _metrics_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -314,7 +790,7 @@ class ClusterWatchCache:
                         group="metrics.k8s.io",
                         version="v1beta1",
                         plural="pods",
-                        _request_timeout=6,
+                        _request_timeout=(8, 25),
                     )
                     for item in res_pods.get("items", []):
                         meta = item.get("metadata", {})
@@ -338,7 +814,7 @@ class ClusterWatchCache:
                         group="metrics.k8s.io",
                         version="v1beta1",
                         plural="nodes",
-                        _request_timeout=6,
+                        _request_timeout=(8, 25),
                     )
                     for item in res_nodes.get("items", []):
                         n_name = item.get("metadata", {}).get("name")
@@ -358,22 +834,15 @@ class ClusterWatchCache:
                     if new_node_metrics:
                         self.node_metrics = new_node_metrics
 
-                    # Record a fresh metric point for each cached pod
-                    for (ns, p_name), pod_obj in list(self.pods.items()):
-                        live = self.pod_metrics.get((ns, p_name))
+                    # Record a fresh metric point for each cached pod using pre-parsed request cache
+                    for key, pod_obj in list(self.pods.items()):
+                        live = self.pod_metrics.get(key)
                         if live is None:
-                            cpu_req = 0
-                            mem_req = 0
-                            if pod_obj.spec and pod_obj.spec.containers:
-                                for c in pod_obj.spec.containers:
-                                    res = c.resources
-                                    if res and res.requests:
-                                        cpu_req += parse_cpu_millicores(res.requests.get("cpu"))
-                                        mem_req += parse_memory_mib(res.requests.get("memory"))
-                            phase = pod_obj.status.phase if pod_obj.status else "Pending"
+                            cpu_req, mem_req = self._pod_request_cache.get(key, (0, 0))
+                            phase = pod_obj.status.phase if getattr(pod_obj, "status", None) else "Pending"
                             live = (cpu_req or 100, mem_req or 128) if phase == "Running" else (0, 0)
 
-                        hist = self.metrics_history.setdefault((ns, p_name), [])
+                        hist = self.metrics_history.setdefault(key, [])
                         hist.append(
                             {
                                 "timestamp": now_iso,
@@ -383,27 +852,43 @@ class ClusterWatchCache:
                                 "networkTxKBps": 0,
                             }
                         )
-                        if len(hist) > 36:
-                            del hist[:-36]
+                        if len(hist) > MAX_METRICS_HISTORY_POINTS:
+                            del hist[:-MAX_METRICS_HISTORY_POINTS]
 
-                if self._core_synced_event.is_set():
+                    should_emit = self._core_synced_event.is_set() and self._is_active_cluster
+
+                if should_emit:
                     self._emit_change("__metrics__")
             except Exception:
                 pass
 
-            self._stop_event.wait(5.0)
+            self._stop_event.wait(self._compute_metrics_interval())
 
     def get_summary(self) -> Dict[str, Any]:
         with self._lock:
             provider, region = infer_provider(self.context_name, self.server_url)
-            ns_list = sorted(self.namespaces.keys())[:30] or ["default"]
-            ns_pod_counts: Dict[str, int] = {ns: 0 for ns in ns_list}
-            for (p_ns, _p_name) in self.pods.keys():
-                ns_pod_counts[p_ns] = ns_pod_counts.get(p_ns, 0) + 1
-            degraded = any(
-                (p.status and p.status.phase not in ("Running", "Succeeded"))
-                for p in self.pods.values()
-            )
+            all_ns = self._get_sorted_namespaces_locked()
+            pods_by_ns = self._by_ns["pods"]
+
+            # Include namespaces discovered only via pods if namespace list is still syncing
+            if all_ns:
+                ns_list = all_ns
+            elif pods_by_ns:
+                ns_list = sorted(pods_by_ns.keys())
+            else:
+                ns_list = ["default"]
+
+            ns_pod_counts: Dict[str, int] = {
+                ns: len(pods_by_ns.get(ns, ()))
+                for ns in ns_list
+            }
+            for pod_ns, bucket in pods_by_ns.items():
+                if pod_ns not in ns_pod_counts:
+                    ns_pod_counts[pod_ns] = len(bucket)
+
+            degraded = bool(self._degraded_pods)
+            synced = self.is_core_synced()
+            sync_status = self._build_sync_status_locked()
             return {
                 "id": self.cluster_id,
                 "name": self.cluster_id,
@@ -413,18 +898,77 @@ class ClusterWatchCache:
                 "k8sVersion": self.k8s_version,
                 "status": "Degraded" if degraded else "Healthy",
                 "namespaces": ns_list,
+                "namespaceCount": len(ns_list),
                 "namespacePodCounts": ns_pod_counts,
                 "nodeCount": len(self.nodes),
                 "podCount": len(self.pods),
+                "watcherState": "synced" if synced else ("syncing" if self._started else "idle"),
+                "syncing": self._started and not synced,
+                "slow": sync_status["slow"],
+                "lastError": sync_status["lastError"],
+                "syncStatus": sync_status,
+            }
+
+    def get_namespaces_page(
+        self,
+        query: str = "",
+        offset: int = 0,
+        limit: int = 100,
+        hide_empty: bool = False,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            all_ns = self._get_sorted_namespaces_locked()
+            pods_by_ns = self._by_ns["pods"]
+            if not all_ns and pods_by_ns:
+                all_ns = sorted(pods_by_ns.keys())
+
+            q = query.strip().lower()
+            filtered: List[Tuple[str, int]] = []
+            for ns in all_ns:
+                count = len(pods_by_ns.get(ns, ()))
+                if hide_empty and count == 0:
+                    continue
+                if q and q not in ns.lower():
+                    continue
+                filtered.append((ns, count))
+
+            # Sort active/non-empty namespaces ahead of empty ones, then alphabetically
+            filtered.sort(key=lambda item: (0 if item[1] > 0 else 1, item[0]))
+            total = len(filtered)
+            safe_offset = max(0, offset)
+            safe_limit = max(1, min(500, limit))
+            page = filtered[safe_offset : safe_offset + safe_limit]
+
+            return {
+                "namespaces": [ns for ns, _ in page],
+                "namespacePodCounts": {ns: cnt for ns, cnt in page},
+                "total": total,
+                "totalAll": len(all_ns),
+                "offset": safe_offset,
+                "limit": safe_limit,
+                "hasMore": (safe_offset + len(page)) < total,
             }
 
     def get_namespace_snapshot(self, namespace: str) -> Dict[str, Any]:
         with self._lock:
+            ns_endpoints = self._by_ns["endpoints"].get(namespace, {})
+            ns_ingresses = self._by_ns["ingresses"].get(namespace, {})
+            ns_services = self._by_ns["services"].get(namespace, {})
+            ns_deployments = self._by_ns["deployments"].get(namespace, {})
+            ns_statefulsets = self._by_ns["statefulsets"].get(namespace, {})
+            ns_daemonsets = self._by_ns["daemonsets"].get(namespace, {})
+            ns_jobs = self._by_ns["jobs"].get(namespace, {})
+            ns_cronjobs = self._by_ns["cronjobs"].get(namespace, {})
+            ns_pods = self._by_ns["pods"].get(namespace, {})
+            ns_configmaps = self._by_ns["configmaps"].get(namespace, {})
+            ns_secrets = self._by_ns["secrets"].get(namespace, {})
+            ns_pvcs_map = self._by_ns["pvcs"].get(namespace, {})
+            ns_serviceaccounts = self._by_ns["serviceaccounts"].get(namespace, {})
+            ns_quotas_map = self._by_ns["resource_quotas"].get(namespace, {})
+
             # Endpoints lookup by service name
             endpoints_by_svc: Dict[str, List[str]] = {}
-            for (ns, ep_name), ep in self.endpoints.items():
-                if ns != namespace:
-                    continue
+            for ep_name, ep in ns_endpoints.items():
                 target_pods: List[str] = []
                 for subset in ep.subsets or []:
                     for addr in (subset.addresses or []) + (subset.not_ready_addresses or []):
@@ -437,9 +981,7 @@ class ClusterWatchCache:
 
             # Ingresses
             ingresses: List[Dict[str, Any]] = []
-            for (ns, ing_name), ing in self.ingresses.items():
-                if ns != namespace:
-                    continue
+            for ing_name, ing in ns_ingresses.items():
                 rules = ing.spec.rules if ing.spec and ing.spec.rules else []
                 host = rules[0].host if rules and rules[0].host else "*"
                 target_services: List[str] = []
@@ -466,9 +1008,7 @@ class ClusterWatchCache:
 
             # Services
             services: List[Dict[str, Any]] = []
-            for (ns, svc_name), svc in self.services.items():
-                if ns != namespace:
-                    continue
+            for svc_name, svc in ns_services.items():
                 spec = svc.spec
                 selector = dict(spec.selector or {}) if spec else {}
                 selector_app = (
@@ -482,7 +1022,9 @@ class ClusterWatchCache:
                 if spec and spec.ports:
                     for sp in spec.ports:
                         ports.append(f"{sp.port}/{sp.protocol or 'TCP'} -> {sp.target_port}")
-                svc_type = (spec.type if spec and spec.type in ("ClusterIP", "LoadBalancer", "NodePort") else "ClusterIP")
+                svc_type = (
+                    spec.type if spec and spec.type in ("ClusterIP", "LoadBalancer", "NodePort") else "ClusterIP"
+                )
                 services.append(
                     {
                         "id": f"svc-{svc_name}",
@@ -500,9 +1042,7 @@ class ClusterWatchCache:
 
             # Workloads (Deployments + StatefulSets + DaemonSets + Jobs + CronJobs)
             workloads: List[Dict[str, Any]] = []
-            for (ns, name), dep in self.deployments.items():
-                if ns != namespace:
-                    continue
+            for name, dep in ns_deployments.items():
                 tpl = dep.spec.template if dep.spec else None
                 tpl_meta = tpl.metadata if tpl else None
                 tpl_spec = tpl.spec if tpl else None
@@ -517,10 +1057,18 @@ class ClusterWatchCache:
                 containers = tpl_spec.containers if tpl_spec else []
                 volumes = (tpl_spec.volumes if tpl_spec else None) or []
                 cfg_refs, sec_refs, pvc_refs = extract_workload_refs(containers, volumes, tpl_spec)
-                sa_name = getattr(tpl_spec, "service_account_name", None) or getattr(tpl_spec, "service_account", None) or "default"
+                sa_name = (
+                    getattr(tpl_spec, "service_account_name", None)
+                    or getattr(tpl_spec, "service_account", None)
+                    or "default"
+                )
                 desired = dep.spec.replicas if dep.spec and dep.spec.replicas is not None else 1
                 ready = dep.status.ready_replicas if dep.status and dep.status.ready_replicas is not None else 0
-                status = "Healthy" if ready >= desired and desired > 0 else ("Pending" if ready == 0 and desired > 0 else "Degraded")
+                status = (
+                    "Healthy"
+                    if ready >= desired and desired > 0
+                    else ("Pending" if ready == 0 and desired > 0 else "Degraded")
+                )
                 workloads.append(
                     {
                         "id": f"dep-{name}",
@@ -532,7 +1080,11 @@ class ClusterWatchCache:
                         "desiredReplicas": desired,
                         "readyReplicas": ready,
                         "image": containers[0].image if containers else "unknown",
-                        "strategy": (dep.spec.strategy.type if dep.spec and dep.spec.strategy and dep.spec.strategy.type else "RollingUpdate"),
+                        "strategy": (
+                            dep.spec.strategy.type
+                            if dep.spec and dep.spec.strategy and dep.spec.strategy.type
+                            else "RollingUpdate"
+                        ),
                         "configRefs": cfg_refs,
                         "secretRefs": sec_refs,
                         "pvcRefs": pvc_refs,
@@ -541,9 +1093,7 @@ class ClusterWatchCache:
                     }
                 )
 
-            for (ns, name), sts in self.statefulsets.items():
-                if ns != namespace:
-                    continue
+            for name, sts in ns_statefulsets.items():
                 tpl = sts.spec.template if sts.spec else None
                 tpl_meta = tpl.metadata if tpl else None
                 tpl_spec = tpl.spec if tpl else None
@@ -558,14 +1108,22 @@ class ClusterWatchCache:
                 containers = tpl_spec.containers if tpl_spec else []
                 volumes = (tpl_spec.volumes if tpl_spec else None) or []
                 cfg_refs, sec_refs, pvc_refs = extract_workload_refs(containers, volumes, tpl_spec)
-                sa_name = getattr(tpl_spec, "service_account_name", None) or getattr(tpl_spec, "service_account", None) or "default"
+                sa_name = (
+                    getattr(tpl_spec, "service_account_name", None)
+                    or getattr(tpl_spec, "service_account", None)
+                    or "default"
+                )
                 if sts.spec and sts.spec.volume_claim_templates:
                     for vct in sts.spec.volume_claim_templates:
                         if vct.metadata and vct.metadata.name and vct.metadata.name not in pvc_refs:
                             pvc_refs.append(vct.metadata.name)
                 desired = sts.spec.replicas if sts.spec and sts.spec.replicas is not None else 1
                 ready = sts.status.ready_replicas if sts.status and sts.status.ready_replicas is not None else 0
-                status = "Healthy" if ready >= desired and desired > 0 else ("Pending" if ready == 0 and desired > 0 else "Degraded")
+                status = (
+                    "Healthy"
+                    if ready >= desired and desired > 0
+                    else ("Pending" if ready == 0 and desired > 0 else "Degraded")
+                )
                 workloads.append(
                     {
                         "id": f"sts-{name}",
@@ -586,9 +1144,7 @@ class ClusterWatchCache:
                     }
                 )
 
-            for (ns, name), ds in self.daemonsets.items():
-                if ns != namespace:
-                    continue
+            for name, ds in ns_daemonsets.items():
                 tpl = ds.spec.template if ds.spec else None
                 tpl_meta = tpl.metadata if tpl else None
                 tpl_spec = tpl.spec if tpl else None
@@ -603,10 +1159,22 @@ class ClusterWatchCache:
                 containers = tpl_spec.containers if tpl_spec else []
                 volumes = (tpl_spec.volumes if tpl_spec else None) or []
                 cfg_refs, sec_refs, pvc_refs = extract_workload_refs(containers, volumes, tpl_spec)
-                sa_name = getattr(tpl_spec, "service_account_name", None) or getattr(tpl_spec, "service_account", None) or "default"
-                desired = ds.status.desired_number_scheduled if ds.status and ds.status.desired_number_scheduled is not None else 0
+                sa_name = (
+                    getattr(tpl_spec, "service_account_name", None)
+                    or getattr(tpl_spec, "service_account", None)
+                    or "default"
+                )
+                desired = (
+                    ds.status.desired_number_scheduled
+                    if ds.status and ds.status.desired_number_scheduled is not None
+                    else 0
+                )
                 ready = ds.status.number_ready if ds.status and ds.status.number_ready is not None else 0
-                status = "Healthy" if (desired == 0 or ready >= desired) else ("Pending" if ready == 0 else "Degraded")
+                status = (
+                    "Healthy"
+                    if (desired == 0 or ready >= desired)
+                    else ("Pending" if ready == 0 else "Degraded")
+                )
                 workloads.append(
                     {
                         "id": f"ds-{name}",
@@ -618,7 +1186,11 @@ class ClusterWatchCache:
                         "desiredReplicas": desired,
                         "readyReplicas": ready,
                         "image": containers[0].image if containers else "unknown",
-                        "strategy": (ds.spec.update_strategy.type if ds.spec and ds.spec.update_strategy and ds.spec.update_strategy.type else "RollingUpdate"),
+                        "strategy": (
+                            ds.spec.update_strategy.type
+                            if ds.spec and ds.spec.update_strategy and ds.spec.update_strategy.type
+                            else "RollingUpdate"
+                        ),
                         "configRefs": cfg_refs,
                         "secretRefs": sec_refs,
                         "pvcRefs": pvc_refs,
@@ -627,9 +1199,7 @@ class ClusterWatchCache:
                     }
                 )
 
-            for (ns, name), job in self.jobs.items():
-                if ns != namespace:
-                    continue
+            for name, job in ns_jobs.items():
                 tpl = job.spec.template if job.spec else None
                 tpl_meta = tpl.metadata if tpl else None
                 tpl_spec = tpl.spec if tpl else None
@@ -643,7 +1213,11 @@ class ClusterWatchCache:
                 containers = tpl_spec.containers if tpl_spec else []
                 volumes = (tpl_spec.volumes if tpl_spec else None) or []
                 cfg_refs, sec_refs, pvc_refs = extract_workload_refs(containers, volumes, tpl_spec)
-                sa_name = getattr(tpl_spec, "service_account_name", None) or getattr(tpl_spec, "service_account", None) or "default"
+                sa_name = (
+                    getattr(tpl_spec, "service_account_name", None)
+                    or getattr(tpl_spec, "service_account", None)
+                    or "default"
+                )
                 desired = job.spec.completions if job.spec and job.spec.completions is not None else 1
                 succeeded = job.status.succeeded if job.status and job.status.succeeded is not None else 0
                 failed = job.status.failed if job.status and job.status.failed is not None else 0
@@ -668,10 +1242,12 @@ class ClusterWatchCache:
                     }
                 )
 
-            for (ns, name), cj in self.cronjobs.items():
-                if ns != namespace:
-                    continue
-                tpl = cj.spec.job_template.spec.template if cj.spec and cj.spec.job_template and cj.spec.job_template.spec else None
+            for name, cj in ns_cronjobs.items():
+                tpl = (
+                    cj.spec.job_template.spec.template
+                    if cj.spec and cj.spec.job_template and cj.spec.job_template.spec
+                    else None
+                )
                 tpl_meta = tpl.metadata if tpl else None
                 tpl_spec = tpl.spec if tpl else None
                 labels = dict((tpl_meta.labels if tpl_meta else None) or {})
@@ -679,7 +1255,11 @@ class ClusterWatchCache:
                 containers = tpl_spec.containers if tpl_spec else []
                 volumes = (tpl_spec.volumes if tpl_spec else None) or []
                 cfg_refs, sec_refs, pvc_refs = extract_workload_refs(containers, volumes, tpl_spec)
-                sa_name = getattr(tpl_spec, "service_account_name", None) or getattr(tpl_spec, "service_account", None) or "default"
+                sa_name = (
+                    getattr(tpl_spec, "service_account_name", None)
+                    or getattr(tpl_spec, "service_account", None)
+                    or "default"
+                )
                 suspended = bool(cj.spec and cj.spec.suspend)
                 workloads.append(
                     {
@@ -704,10 +1284,12 @@ class ClusterWatchCache:
             # Pods
             pods: List[Dict[str, Any]] = []
             now_dt = datetime.now(timezone.utc)
-            referenced_sas: Set[str] = {w.get("serviceAccountName", "") for w in workloads if w.get("serviceAccountName")}
-            for (ns, pod_name), p in self.pods.items():
-                if ns != namespace:
-                    continue
+            now_iso = iso_now()
+            referenced_sas: Set[str] = {
+                w.get("serviceAccountName", "") for w in workloads if w.get("serviceAccountName")
+            }
+            for pod_name, p in ns_pods.items():
+                key = (namespace, pod_name)
                 labels = dict(p.metadata.labels or {})
                 app_label = (
                     labels.get("app")
@@ -741,12 +1323,18 @@ class ClusterWatchCache:
 
                 raw_containers = (p.spec.containers if p.spec and p.spec.containers else []) or []
                 raw_volumes = (p.spec.volumes if p.spec and p.spec.volumes else []) or []
-                pod_cfg_refs, pod_sec_refs, pod_pvc_refs = extract_workload_refs(raw_containers, raw_volumes, p.spec)
+                pod_cfg_refs, pod_sec_refs, pod_pvc_refs = extract_workload_refs(
+                    raw_containers, raw_volumes, p.spec
+                )
                 pod_sa_name = (
-                    getattr(p.spec, "service_account_name", None)
-                    or getattr(p.spec, "service_account", None)
-                    or "default"
-                ) if p.spec else "default"
+                    (
+                        getattr(p.spec, "service_account_name", None)
+                        or getattr(p.spec, "service_account", None)
+                        or "default"
+                    )
+                    if p.spec
+                    else "default"
+                )
                 if pod_sa_name:
                     referenced_sas.add(pod_sa_name)
 
@@ -770,18 +1358,18 @@ class ClusterWatchCache:
                 mem_lim = mem_lim or max(512, mem_req * 2)
 
                 live_cpu, live_mem = self.pod_metrics.get(
-                    (ns, pod_name),
+                    key,
                     (cpu_req if pod_status == "Running" else 0, mem_req if pod_status == "Running" else 0),
                 )
 
                 created = p.metadata.creation_timestamp
                 age_seconds = max(1, int((now_dt - created).total_seconds())) if created else 1
 
-                hist = self.metrics_history.setdefault((ns, pod_name), [])
+                hist = self.metrics_history.setdefault(key, [])
                 if not hist:
                     hist.append(
                         {
-                            "timestamp": iso_now(),
+                            "timestamp": now_iso,
                             "cpuMillicores": live_cpu,
                             "memMiB": live_mem,
                             "networkRxKBps": 0,
@@ -820,24 +1408,22 @@ class ClusterWatchCache:
 
             # ConfigMaps, Secrets, PVCs, ServiceAccounts
             configs: List[Dict[str, Any]] = []
-            for (ns, cm_name), cm in self.configmaps.items():
-                if ns != namespace:
-                    continue
+            for cm_name, cm in ns_configmaps.items():
                 if cm_name == "kube-root-ca.crt" and not pods and not workloads:
                     continue
-                keys = list((cm.data or {}).keys())
+                keys_len = len(cm.data or {})
                 configs.append(
                     {
                         "id": f"cm-{cm_name}",
                         "name": cm_name,
                         "kind": "ConfigMap",
                         "namespace": namespace,
-                        "summary": "CA root bundle" if cm_name == "kube-root-ca.crt" else f"{len(keys)} keys",
+                        "summary": "CA root bundle" if cm_name == "kube-root-ca.crt" else f"{keys_len} keys",
                         "status": "Healthy",
                     }
                 )
-            for (ns, sec_name), sec in self.secrets.items():
-                if ns != namespace or sec.type == "kubernetes.io/service-account-token":
+            for sec_name, sec in ns_secrets.items():
+                if sec.type == "kubernetes.io/service-account-token":
                     continue
                 configs.append(
                     {
@@ -849,9 +1435,7 @@ class ClusterWatchCache:
                         "status": "Healthy",
                     }
                 )
-            for (ns, pvc_name), pvc in self.pvcs.items():
-                if ns != namespace:
-                    continue
+            for pvc_name, pvc in ns_pvcs_map.items():
                 storage = (
                     pvc.spec.resources.requests.get("storage")
                     if pvc.spec and pvc.spec.resources and pvc.spec.resources.requests
@@ -868,9 +1452,7 @@ class ClusterWatchCache:
                         "status": "Healthy" if phase == "Bound" else "Pending",
                     }
                 )
-            for (ns, sa_name), sa in self.serviceaccounts.items():
-                if ns != namespace:
-                    continue
+            for sa_name, sa in ns_serviceaccounts.items():
                 if sa_name == "default" and sa_name not in referenced_sas:
                     continue
                 sec_count = len(getattr(sa, "secrets", None) or [])
@@ -885,32 +1467,58 @@ class ClusterWatchCache:
                     }
                 )
 
-            # Update service status from matching workload or pods
+            # Fast O(S + W + P) indexed service status resolution with selector fallback
+            workloads_by_app: Dict[str, Dict[str, Any]] = {}
+            for w in workloads:
+                workloads_by_app.setdefault(w["appLabel"], w)
+            pods_by_name: Dict[str, Dict[str, Any]] = {p["name"]: p for p in pods}
+            pods_by_app: Dict[str, List[Dict[str, Any]]] = {}
+            for p in pods:
+                pods_by_app.setdefault(p["appLabel"], []).append(p)
+
             for svc in services:
                 svc_selector = svc.get("selector") or {}
-                svc_ep_pods = set(svc.get("endpointPodNames") or [])
-                matching_w = next(
-                    (
-                        w
-                        for w in workloads
-                        if (
-                            (svc_selector and all((w.get("labels") or {}).get(k) == v for k, v in svc_selector.items()))
-                            or w["appLabel"] == svc["selectorApp"]
+                svc_ep_pods = svc.get("endpointPodNames") or []
+                matching_w: Optional[Dict[str, Any]] = None
+
+                if svc_selector:
+                    candidate = workloads_by_app.get(svc["selectorApp"])
+                    if candidate and all(
+                        (candidate.get("labels") or {}).get(k) == v for k, v in svc_selector.items()
+                    ):
+                        matching_w = candidate
+                    else:
+                        matching_w = next(
+                            (
+                                w
+                                for w in workloads
+                                if all((w.get("labels") or {}).get(k) == v for k, v in svc_selector.items())
+                            ),
+                            None,
                         )
-                    ),
-                    None,
-                )
+                if matching_w is None:
+                    matching_w = workloads_by_app.get(svc["selectorApp"])
+
                 if matching_w:
                     svc["status"] = matching_w["status"]
                 else:
-                    matching_pods = [
-                        p
-                        for p in pods
-                        if (
-                            p["name"] in svc_ep_pods
-                            or (svc_selector and all((p.get("labels") or {}).get(k) == v for k, v in svc_selector.items()))
-                        )
-                    ]
+                    matching_pods: List[Dict[str, Any]] = []
+                    if svc_ep_pods:
+                        matching_pods = [pods_by_name[pn] for pn in svc_ep_pods if pn in pods_by_name]
+                    if not matching_pods and svc_selector:
+                        candidate_pods = pods_by_app.get(svc["selectorApp"])
+                        if candidate_pods:
+                            matching_pods = [
+                                p
+                                for p in candidate_pods
+                                if all((p.get("labels") or {}).get(k) == v for k, v in svc_selector.items())
+                            ]
+                        if not matching_pods:
+                            matching_pods = [
+                                p
+                                for p in pods
+                                if all((p.get("labels") or {}).get(k) == v for k, v in svc_selector.items())
+                            ]
                     if matching_pods:
                         if any(p["status"] in ("CrashLoopBackOff", "Terminating") for p in matching_pods):
                             svc["status"] = "Degraded"
@@ -925,24 +1533,15 @@ class ClusterWatchCache:
             ingresses.sort(key=lambda x: x["name"])
             configs.sort(key=lambda x: x["name"])
 
-            ns_pvcs = [pvc for (ns, _), pvc in self.pvcs.items() if ns == namespace]
-            ns_quotas = [rq for (ns, _), rq in self.resource_quotas.items() if ns == namespace]
-            cpu_cap_total = 0
-            mem_cap_total = 0
-            for n in self.nodes.values():
-                cap = n.status.capacity if getattr(n, "status", None) and getattr(n.status, "capacity", None) else {}
-                cpu_cap_total += parse_cpu_millicores(cap.get("cpu")) or 4000
-                mem_cap_total += parse_memory_mib(cap.get("memory")) or 8192
-
             quota_usage = build_namespace_quota_usage(
                 pods=pods,
                 workloads=workloads,
                 services=services,
                 configs=configs,
-                cpu_capacity_millicores=cpu_cap_total,
-                mem_capacity_mib=mem_cap_total,
-                resource_quotas=ns_quotas,
-                pvc_objects=ns_pvcs,
+                cpu_capacity_millicores=self._cluster_cpu_cap,
+                mem_capacity_mib=self._cluster_mem_cap,
+                resource_quotas=list(ns_quotas_map.values()),
+                pvc_objects=list(ns_pvcs_map.values()),
             )
 
             return {
@@ -959,11 +1558,6 @@ class ClusterWatchCache:
     def get_cluster_state(self, namespace_filter: Optional[str] = None) -> Dict[str, Any]:
         with self._lock:
             provider, region = infer_provider(self.context_name, self.server_url)
-
-            node_pod_counts: Dict[str, int] = {}
-            for p in self.pods.values():
-                if p.spec and p.spec.node_name:
-                    node_pod_counts[p.spec.node_name] = node_pod_counts.get(p.spec.node_name, 0) + 1
 
             nodes: List[Dict[str, Any]] = []
             for n_name, n in sorted(self.nodes.items()):
@@ -996,7 +1590,9 @@ class ClusterWatchCache:
                 cpu_cap = parse_cpu_millicores(cap.get("cpu")) or 4000
                 mem_cap = parse_memory_mib(cap.get("memory")) or 8192
                 cpu_used, mem_used = self.node_metrics.get(n_name, (0, 0))
-                kubelet_ver = n.status.node_info.kubelet_version if n.status and n.status.node_info else self.k8s_version
+                kubelet_ver = (
+                    n.status.node_info.kubelet_version if n.status and n.status.node_info else self.k8s_version
+                )
                 nodes.append(
                     {
                         "id": f"node-{n_name}",
@@ -1010,51 +1606,44 @@ class ClusterWatchCache:
                         "cpuUsedMillicores": cpu_used,
                         "memCapacityMiB": mem_cap,
                         "memUsedMiB": mem_used,
-                        "podCount": node_pod_counts.get(n_name, 0),
+                        "podCount": self._node_pod_counts.get(n_name, 0),
                     }
                 )
 
-            ns_items = sorted(self.namespaces.keys())
-            ns_names = ns_items[:30]
-            if namespace_filter and namespace_filter in ns_items and namespace_filter not in ns_names:
-                ns_names.insert(0, namespace_filter)
+            all_ns = self._get_sorted_namespaces_locked()
+            pods_by_ns = self._by_ns["pods"]
+            if not all_ns and pods_by_ns:
+                all_ns = sorted(pods_by_ns.keys())
 
-            namespace_pod_counts: Dict[str, int] = {ns_name: 0 for ns_name in ns_items}
-            degraded = False
-            for (pod_ns, _), p in self.pods.items():
-                namespace_pod_counts[pod_ns] = namespace_pod_counts.get(pod_ns, 0) + 1
-                if p.status:
-                    phase = p.status.phase or "Pending"
-                    if phase not in ("Running", "Succeeded"):
-                        degraded = True
-                    for cs in (p.status.container_statuses or []):
-                        if cs.state and cs.state.waiting and cs.state.waiting.reason:
-                            degraded = True
+            namespace_pod_counts: Dict[str, int] = {
+                ns_name: len(pods_by_ns.get(ns_name, ())) for ns_name in all_ns
+            }
+            for pod_ns, bucket in pods_by_ns.items():
+                if pod_ns not in namespace_pod_counts:
+                    namespace_pod_counts[pod_ns] = len(bucket)
 
-            target_ns_set = (
-                {namespace_filter}
-                if (namespace_filter and namespace_filter in ns_items)
-                else set(ns_names)
-            )
-            namespaces: Dict[str, Any] = {}
-            for ns_name in ns_names:
-                if ns_name in target_ns_set:
-                    snap = self.get_namespace_snapshot(ns_name)
-                    namespaces[ns_name] = snap
-                    namespace_pod_counts[ns_name] = len(snap["pods"])
-                    if any(p["status"] in ("CrashLoopBackOff", "Pending", "Degraded") for p in snap["pods"]):
-                        degraded = True
+            # Resolve the single target namespace to hydrate fully (avoid shipping 500 empty dicts)
+            selected_ns: Optional[str] = None
+            if namespace_filter and (namespace_filter in self.namespaces or namespace_filter in pods_by_ns):
+                selected_ns = namespace_filter
+            elif all_ns:
+                non_sys_active = next(
+                    (ns for ns in all_ns if not ns.startswith("kube-") and namespace_pod_counts.get(ns, 0) > 0),
+                    None,
+                )
+                if non_sys_active:
+                    selected_ns = non_sys_active
+                elif "default" in self.namespaces:
+                    selected_ns = "default"
                 else:
-                    namespaces[ns_name] = {
-                        "name": ns_name,
-                        "status": "Active",
-                        "ingresses": [],
-                        "services": [],
-                        "workloads": [],
-                        "pods": [],
-                        "configs": [],
-                    }
+                    selected_ns = all_ns[0]
 
+            namespaces: Dict[str, Any] = {}
+            if selected_ns:
+                namespaces[selected_ns] = self.get_namespace_snapshot(selected_ns)
+
+            synced = self.is_core_synced()
+            sync_status = self._build_sync_status_locked()
             return {
                 "id": self.cluster_id,
                 "name": self.cluster_id,
@@ -1063,8 +1652,14 @@ class ClusterWatchCache:
                 "region": region,
                 "k8sVersion": self.k8s_version,
                 "apiServerEndpoint": self.server_url,
-                "status": "Degraded" if degraded else "Healthy",
+                "status": "Degraded" if self._degraded_pods else "Healthy",
                 "nodes": nodes,
                 "namespaces": namespaces,
+                "namespaceNames": all_ns,
+                "namespaceCount": len(all_ns),
                 "namespacePodCounts": namespace_pod_counts,
+                "syncing": self._started and not synced,
+                "slow": sync_status["slow"],
+                "lastError": sync_status["lastError"],
+                "syncStatus": sync_status,
             }

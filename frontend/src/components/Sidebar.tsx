@@ -1,7 +1,7 @@
+import { useMemo } from 'react';
 import {
   Box,
   Check,
-  ChevronDown,
   LayoutGrid,
   MessageSquare,
   Moon,
@@ -14,6 +14,7 @@ import {
 import type { K8sClusterState, K8sClusterSummary } from '../types/k8s';
 import { getStatusTone } from '../utils/format';
 import { deriveQuotaUsage, formatCpuCompact, formatMemCompact } from './NamespaceQuotaBar';
+import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
 export type WorkspaceFocus = 'split' | 'topology' | 'telemetry' | 'chat';
 export type WorkbenchPaneKey = 'topology' | 'telemetry' | 'chat';
@@ -42,6 +43,7 @@ interface SidebarProps {
   onSelectFocus: (focus: WorkspaceFocus) => void;
   onTogglePane: (pane: WorkbenchPaneKey) => void;
   onChangeTheme: (theme: ThemeMode) => void;
+  onOpenContextModal?: () => void;
   onGoHome?: () => void;
 }
 
@@ -139,20 +141,81 @@ export function Sidebar({
   onSelectFocus,
   onTogglePane,
   onChangeTheme,
+  onOpenContextModal,
   onGoHome,
 }: SidebarProps) {
   const activeSummary = clusters.find((c) => c.id === activeClusterId);
-  const namespaces = activeCluster
-    ? Object.keys(activeCluster.namespaces)
-    : activeSummary?.namespaces ?? [];
-  const activeNsSnapshot = activeCluster?.namespaces[activeNamespace];
-  const activeNsPodCount =
-    activeNsSnapshot?.pods.length ??
-    activeCluster?.namespacePodCounts?.[activeNamespace] ??
-    activeSummary?.namespacePodCounts?.[activeNamespace] ??
-    0;
-  const activeNsQuota = deriveQuotaUsage(activeCluster, activeNamespace);
-  const clusterTone = activeCluster ? getStatusTone(activeCluster.status) : null;
+  const matchingClusterState = activeCluster?.id === activeClusterId ? activeCluster : null;
+
+  const namespaces = useMemo(() => {
+    const merged = new Set<string>();
+    if (activeSummary?.namespaces?.length) {
+      for (const ns of activeSummary.namespaces) merged.add(ns);
+    }
+    if (matchingClusterState?.namespaceNames?.length) {
+      for (const ns of matchingClusterState.namespaceNames) merged.add(ns);
+    }
+    if (matchingClusterState?.namespaces) {
+      for (const ns of Object.keys(matchingClusterState.namespaces)) merged.add(ns);
+    }
+    if (activeNamespace) merged.add(activeNamespace);
+    return Array.from(merged);
+  }, [activeSummary, matchingClusterState, activeNamespace]);
+
+  const podCounts = useMemo(() => {
+    const counts: Record<string, number> = {
+      ...(activeSummary?.namespacePodCounts ?? {}),
+      ...(matchingClusterState?.namespacePodCounts ?? {}),
+    };
+    if (matchingClusterState?.namespaces) {
+      for (const [ns, snap] of Object.entries(matchingClusterState.namespaces)) {
+        counts[ns] = snap.pods.length;
+      }
+    }
+    return counts;
+  }, [activeSummary, matchingClusterState]);
+
+  const clusterOptions = useMemo<SearchableSelectOption[]>(
+    () =>
+      clusters.map((c) => ({
+        value: c.id,
+        label: c.name,
+        sublabel: `${c.provider} · ${c.region}`,
+        badge:
+          c.watcherState === 'idle'
+            ? 'lazy'
+            : c.watcherState === 'syncing'
+            ? 'syncing'
+            : `${c.namespaceCount ?? c.namespaces.length} ns`,
+      })),
+    [clusters]
+  );
+
+  const namespaceOptions = useMemo<SearchableSelectOption[]>(() => {
+    const sorted = [...namespaces].sort((a, b) => {
+      const aActive = (podCounts[a] ?? 0) > 0 ? 0 : 1;
+      const bActive = (podCounts[b] ?? 0) > 0 ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+      return a.localeCompare(b);
+    });
+    return sorted.map((ns) => {
+      const count = podCounts[ns] ?? 0;
+      return {
+        value: ns,
+        label: ns,
+        badge: `${count} pods`,
+        empty: count === 0,
+      };
+    });
+  }, [namespaces, podCounts]);
+
+  const activeNsPodCount = podCounts[activeNamespace] ?? 0;
+  const totalNsCount =
+    matchingClusterState?.namespaceCount ??
+    activeSummary?.namespaceCount ??
+    namespaces.length;
+  const activeNsQuota = deriveQuotaUsage(matchingClusterState, activeNamespace);
+  const clusterTone = matchingClusterState ? getStatusTone(matchingClusterState.status) : null;
 
   const providerColor =
     activeCluster?.provider === 'AKS'
@@ -210,64 +273,64 @@ export function Sidebar({
         </div>
 
         <div className="space-y-1.5">
-          <label
-            htmlFor="sidebar-cluster-select"
-            className="block text-xs font-medium text-slate-600 dark:text-slate-400"
-          >
-            Cluster
-          </label>
-          <div className="relative">
-            <select
-              id="sidebar-cluster-select"
-              value={activeClusterId}
-              onChange={(e) => onSelectCluster(e.target.value)}
-              className="w-full appearance-none bg-white dark:bg-[#0A0F1A] border border-blue-200/90 dark:border-slate-700 hover:border-blue-400 dark:hover:border-blue-500 rounded-md pl-3 pr-8 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 cursor-pointer shadow-2xs"
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="sidebar-cluster-select"
+              className="block text-xs font-medium text-slate-600 dark:text-slate-400"
             >
-              {clusters.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} ({c.provider})
-                </option>
-              ))}
-            </select>
-            <ChevronDown
-              className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"
-              aria-hidden="true"
-            />
+              Cluster
+            </label>
+            {clusters.length > 1 && (
+              <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
+                {clusters.length}
+              </span>
+            )}
           </div>
+          <SearchableSelect
+            id="sidebar-cluster-select"
+            ariaLabel="Select Cluster"
+            value={activeClusterId}
+            displayLabel={
+              activeSummary ? `${activeSummary.name} (${activeSummary.provider})` : activeClusterId
+            }
+            options={clusterOptions}
+            placeholder={`Filter ${clusters.length} clusters...`}
+            accent="blue"
+            initialLimit={40}
+            onChange={onSelectCluster}
+            footerActionLabel={onOpenContextModal ? 'Browse all clusters & namespaces...' : undefined}
+            onFooterAction={onOpenContextModal}
+          />
         </div>
 
         <div className="space-y-1.5">
-          <label
-            htmlFor="sidebar-namespace-select"
-            className="block text-xs font-medium text-slate-600 dark:text-slate-400"
-          >
-            Namespace
-          </label>
-          <div className="relative">
-            <select
-              id="sidebar-namespace-select"
-              value={activeNamespace}
-              onChange={(e) => onSelectNamespace(e.target.value)}
-              className="w-full appearance-none bg-white dark:bg-[#0A0F1A] border border-indigo-200/90 dark:border-slate-700 hover:border-indigo-400 dark:hover:border-indigo-500 rounded-md pl-3 pr-8 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 cursor-pointer shadow-2xs"
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="sidebar-namespace-select"
+              className="block text-xs font-medium text-slate-600 dark:text-slate-400"
             >
-              {namespaces.map((ns) => {
-                const count =
-                  activeCluster?.namespacePodCounts?.[ns] ??
-                  activeSummary?.namespacePodCounts?.[ns] ??
-                  activeCluster?.namespaces[ns]?.pods.length ??
-                  0;
-                return (
-                  <option key={ns} value={ns}>
-                    {ns} ({count} pods)
-                  </option>
-                );
-              })}
-            </select>
-            <ChevronDown
-              className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"
-              aria-hidden="true"
-            />
+              Namespace
+            </label>
+            {totalNsCount > 0 && (
+              <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
+                {totalNsCount}
+              </span>
+            )}
           </div>
+          <SearchableSelect
+            id="sidebar-namespace-select"
+            ariaLabel="Select Namespace"
+            value={activeNamespace}
+            displayLabel={`${activeNamespace} (${activeNsPodCount} pods)`}
+            options={namespaceOptions}
+            placeholder={`Filter ${totalNsCount} namespaces...`}
+            accent="indigo"
+            initialLimit={60}
+            allowHideEmpty
+            onChange={onSelectNamespace}
+            footerActionLabel={onOpenContextModal ? 'Open context switcher (⌘K)...' : undefined}
+            onFooterAction={onOpenContextModal}
+          />
         </div>
       </div>
 

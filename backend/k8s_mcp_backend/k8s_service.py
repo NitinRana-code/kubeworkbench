@@ -59,10 +59,63 @@ class K8sService:
             for cid in self.fallback_store.get_cluster_ids():
                 self._emit_change(cid, "__metrics__")
 
+    def set_active_cluster(self, cluster_id: str) -> None:
+        if self.use_live:
+            self.live_provider.set_active_cluster(cluster_id)
+
+    def retry_cluster_sync(self, cluster_id: str) -> None:
+        if self.use_live:
+            self.live_provider.retry_cluster_sync(cluster_id)
+
     def get_cluster_summaries(self) -> List[Dict[str, Any]]:
         if self.use_live:
             return self.live_provider.get_cluster_summaries()
         return self.fallback_store.get_cluster_summaries()
+
+    def get_cluster_namespaces(
+        self,
+        cluster_id: str,
+        query: str = "",
+        offset: int = 0,
+        limit: int = 100,
+        hide_empty: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        if self.use_live:
+            return self.live_provider.get_cluster_namespaces(
+                cluster_id,
+                query=query,
+                offset=offset,
+                limit=limit,
+                hide_empty=hide_empty,
+            )
+        state = self.fallback_store.get_cluster_state(cluster_id)
+        if not state:
+            return None
+        all_ns = sorted(state.get("namespaces", {}).keys())
+        pod_counts = {
+            ns: len(state["namespaces"][ns].get("pods", []))
+            for ns in all_ns
+        }
+        q = query.strip().lower()
+        filtered = [
+            (ns, pod_counts[ns])
+            for ns in all_ns
+            if (not hide_empty or pod_counts[ns] > 0) and (not q or q in ns.lower())
+        ]
+        filtered.sort(key=lambda item: (0 if item[1] > 0 else 1, item[0]))
+        total = len(filtered)
+        safe_offset = max(0, offset)
+        safe_limit = max(1, min(500, limit))
+        page = filtered[safe_offset : safe_offset + safe_limit]
+        return {
+            "namespaces": [ns for ns, _ in page],
+            "namespacePodCounts": {ns: cnt for ns, cnt in page},
+            "total": total,
+            "totalAll": len(all_ns),
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "hasMore": (safe_offset + len(page)) < total,
+        }
 
     def get_cluster_state(self, cluster_id: str, namespace_filter: Optional[str] = None) -> Optional[Dict[str, Any]]:
         if self.use_live:
